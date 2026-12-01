@@ -50,7 +50,8 @@ This section guides you through the cluster creation process, ensuring that your
     gcloud storage buckets create gs://BUCKET_NAME \
     --default-storage-class=STANDARD \
     --location=COMPUTE_REGION \
-    --uniform-bucket-level-access
+    --uniform-bucket-level-access \
+    --public-access-prevention
     gcloud storage buckets update gs://BUCKET_NAME --versioning
     ```
 
@@ -165,7 +166,7 @@ vars:
   enable_pathways_for_tpus: true
 ```
 
-*Note: Enabling Pathways statically provisions a `cpu-np` node pool (utilizing `n4-standard-64` by default) to host the coordinator head pod, while GKE autoscaling dynamically manages its size between 0 and 100 based on job load.*
+*Note: Enabling Pathways statically provisions a `cpu-np` node pool (utilizing `n4-standard-64` by default, configurable via `pathways_cpu_node_pool_machine_type`) to host the coordinator head pod, while GKE autoscaling dynamically manages its size between 0 and 100 based on job load (configurable via `pathways_cpu_node_pool_total_min_nodes` and `pathways_cpu_node_pool_total_max_nodes`).*
 
 ### 2. Verify Job Manifest (Dry-Run)
 

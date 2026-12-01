@@ -32,7 +32,7 @@ Google Cloud is standardizing AI/ML infrastructure orchestration on **Cluster To
 - **Shorthand Compute Resolution**: Pass TPU shorthand directly to `--compute-type` (e.g., `--compute-type v6e-16`), automatically deducing machine types, VMs per slice, and TPU topology.
 - **Streamlined Workload Submission**: Submit multi-node TPU and GPU workloads directly using `gcluster job submit` integrated with JobSet and Kueue.
 - **On-the-Fly Image Building**: Build container images directly during submission using `--base-image` and `--build-context` via Crane when `GCLUSTER_IMAGE_REPO` is set.
-- **Inline Storage Mounting & Mount Options**: Mount Cloud Storage buckets (`gs://`), Kubernetes PVCs (by claim name), or Filestore (`filestore://`) inline during job submission using the `--mount` flag with custom GCS Fuse options (`options=<options>`), replacing separate `xpk storage attach` workflows.
+- **Inline Storage Mounting & Mount Options**: Mount Cloud Storage buckets (`gs://`), Filestore (`filestore://`), NFS exports (`nfs://`), or Kubernetes PVCs (`<pvc-name>` or `<pvc-name>/<sub-path>`) inline during job submission using the `--mount` flag with custom GCS Fuse options (`options=<options>`), replacing separate `xpk storage attach` workflows.
 - **Advanced Features**: Support for Multi-Tier Checkpointing (MTC), Pathways multi-host workloads, parallel containers, and AI Accelerators (NVIDIA A3 High/Mega/Ultra, A4/GB200, Google TPU v4, v5e, v5p, v6e, and TPU v7x).
 
 ---
@@ -44,7 +44,7 @@ Google Cloud is standardizing AI/ML infrastructure orchestration on **Cluster To
 | **Infrastructure Provisioning** | Imperative (`xpk cluster create` with CLI flags) | Declarative Blueprint (`gcluster deploy <blueprint_file.yaml>`) |
 | **State Management** | Implicit / GCS bucket state | Terraform state backed by GCS |
 | **Workload Submission** | `xpk workload create` | `gcluster job submit` |
-| **Storage Attaching** | `xpk storage attach` (separate step) | Inline `--mount` flag with `gcluster job submit` (`gs://`, `filestore://`, or PVC claim name) |
+| **Storage Attaching** | `xpk storage attach` (separate step) | Inline `--mount` flag with `gcluster job submit` (`gs://`, `filestore://`, `nfs://`, `<pvc-name>`, or `<pvc-name>/<sub-path>`) |
 | **Mount Options** | `--mount-options` | Inline `options=<options>` within `--mount` (GCS `gs://` volumes exclusively) |
 | **Parallel Containers** | Enabled by default for TPU v7/v7x | Enabled by default; disable via `--gke-disable-parallel-containers` |
 | **Pathways Support** | `xpk workload create-pathways` | `gcluster job submit --pathways` |
@@ -81,15 +81,15 @@ gcloud auth login
 gcloud auth application-default login
 gcloud config set project YOUR_PROJECT_ID
 
-# Set GCLUSTER_IMAGE_REPO to your Artifact Registry repository name (not the full URL):
+# Set GCLUSTER_IMAGE_REPO to an Artifact Registry repository name (or a full registry/repository prefix):
 export GCLUSTER_IMAGE_REPO="my-ar-repo"
 ```
 
 > [!NOTE]
-> **Artifact Registry configuration for on-the-fly builds (`GCLUSTER_IMAGE_REPO`):**
+> **Container registry configuration for on-the-fly builds (`GCLUSTER_IMAGE_REPO`):**
 >
-> - When you use `--base-image` with `--build-context`, `gcluster` automatically constructs the target image registry path using your cluster's region and project ID: `REGION-docker.pkg.dev/PROJECT_ID/IMAGE_REPO/IMAGE_NAME:TAG` (where `IMAGE_REPO` is the value of `$GCLUSTER_IMAGE_REPO`).
-> - **Cross-region / cross-project constraint:** The on-the-fly container image builder currently does not support Artifact Registry repositories located in a different region or Google Cloud project than the target cluster. If your workflow relies on a centralized registry across projects or regions, build and push your container image independently, and supply the full image URI directly via `--image`.
+> - When `GCLUSTER_IMAGE_REPO` is set to a bare repository name (or subpath such as `my-ar-repo/team-a`), `gcluster` constructs the regional Artifact Registry path using your cluster's region and project ID: `REGION-docker.pkg.dev/PROJECT_ID/IMAGE_REPO/USER-runner:TAG`.
+> - **Cross-region, cross-project, and non-Artifact Registry OCI repositories:** To push to an Artifact Registry repository in another region or Google Cloud project—or to an OCI registry such as Harbor—set `GCLUSTER_IMAGE_REPO` to the full `<registry-host>/<repository>` prefix (for example, `us-west4-docker.pkg.dev/shared-project/my-ar-repo` or `harbor.example.com/ml-team`).
 
 ---
 
@@ -227,7 +227,7 @@ Supported hardware shorthands (such as `v6e-4`, `v5e-8` / `v5litepod-8`, `v4-8`,
 | `--priority <PRIORITY>` | `--priority <PRIORITY>` | Kueue queue priority (`low`, `medium`, `high`) |
 | `--wait-for-job-completion` | `--await-job-completion` | Blocks CLI until job finishes |
 | `--env KEY=VAL` | `--env KEY=VAL` | Environment variables |
-| `--storage <NAME>` | `--mount <SRC>;<DEST>[;<MODE>][;options=<OPTS>]` | Inline storage mount (`gs://`, `filestore://`, or PVC claim name). Mode defaults to `ro`. **Note**: `options=` is supported exclusively for GCS volumes (`gs://`) |
+| `--storage <NAME>` | `--mount "<SRC>;<DEST>[;<MODE>][;options=<OPTS>]"` | Inline storage mount (`gs://`, `filestore://`, `nfs://`, `<pvc-name>`, or `<pvc-name>/<sub-path>`). Mode defaults to `ro`. **Note**: `options=` is supported exclusively for GCS volumes (`gs://`) |
 | `--use-parallel-containers false` | `--gke-disable-parallel-containers` | Explicitly disables parallel containers on TPU v7/v7x hardware |
 | `--service-account <SA>` | `--service-account <SA>` | Kubernetes service account name |
 | `--max-restarts <N>` | `--restarts <N>` | Maximum JobSet restarts |
@@ -273,7 +273,7 @@ The shorthand `v6e-16` resolves to machine type `ct6e-standard-4t` and topology 
 Replace separate `xpk storage attach` commands and storage options with inline `--mount` flags:
 
 ```bash
-# Mount Cloud Storage with read-write mode and custom GCS Fuse options:
+# Mount Cloud Storage (with custom GCS Fuse options), NFS, and PVC volumes:
 gcluster job submit \
   --name data-job \
   --cluster my-tpu-cluster \
@@ -283,11 +283,13 @@ gcluster job submit \
   --image us-docker.pkg.dev/my-project/my-repo/train:v1 \
   --command 'python3 train.py --data_dir=/mnt/gcs_data' \
   --mount 'gs://my-gcs-bucket/dataset;/mnt/gcs_data;rw;options=implicit-dirs' \
-  --mount 'my-pvc-claim;/mnt/pvc_data;ro'
+  --mount 'nfs://10.0.0.10/exports/datasets;/mnt/nfs_data;ro' \
+  --mount 'my-pvc-claim;/mnt/pvc_data;ro' \
+  --mount 'my-pvc-claim/checkpoints;/mnt/checkpoints;rw'
 ```
 
 > [!WARNING]
-> **Important Constraint on `options=`**: The `options=` parameter is strictly validated by `gcluster` and is supported exclusively for Cloud Storage volumes (`gs://`). Appending options to non-GCS volumes (such as `filestore://` or PVCs) will result in a CLI validation error.
+> **Important Constraint on `options=`**: The `options=` parameter is strictly validated by `gcluster` and is supported exclusively for Cloud Storage volumes (`gs://`). Appending options to non-GCS volumes (such as `filestore://`, `nfs://`, or PVCs) will result in a CLI validation error.
 
 ---
 
@@ -356,7 +358,7 @@ gcluster job submit \
 | `xpk cluster describe` | `gcluster cluster describe` | Describe cluster status |
 | `xpk workload create` | `gcluster job submit` | Submits JobSet workload |
 | `xpk workload create-pathways` | `gcluster job submit --pathways` | Submits Pathways workload |
-| `xpk storage attach` | Inline `--mount` flag with `gcluster job submit` | Supports `gs://`, `filestore://`, and PVC claim names. `options=` is GCS `gs://` exclusive |
+| `xpk storage attach` | Inline `--mount` flag with `gcluster job submit` | Supports `gs://`, `filestore://`, `nfs://`, `<pvc-name>`, and `<pvc-name>/<sub-path>`. `options=` is GCS `gs://` exclusive |
 | `xpk workload list` | `gcluster job list` | List active workloads |
 | `xpk workload delete` | `gcluster job cancel <workload_name>` | Cancel running workload |
 | `xpk inspector` | `gcluster job logs <workload_name>` | View workload logs |

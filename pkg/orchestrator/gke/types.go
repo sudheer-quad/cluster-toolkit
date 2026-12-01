@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"hpc-toolkit/pkg/config"
 	"hpc-toolkit/pkg/orchestrator"
+	"hpc-toolkit/pkg/orchestrator/k8s"
 	"hpc-toolkit/pkg/shell"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +34,9 @@ import (
 	compute "google.golang.org/api/compute/v1"
 	iamapi "google.golang.org/api/iam/v1"
 	gcs "google.golang.org/api/storage/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -41,9 +45,16 @@ import (
 
 const (
 	// tpuTopologyLabel is the GKE label for TPU topology.
-	tpuTopologyLabel = "cloud.google.com/gke-tpu-topology"
+	tpuTopologyLabel = k8s.GKETPUTopologyLabel
+	// tpuSliceLabelPrefix and tpuPartitionLabelPrefix identify GKE TPU slice and TPU 7x partition topology labels.
+	tpuSliceLabelPrefix     = "cloud.google.com/gke-tpu-slice-"
+	tpuPartitionLabelPrefix = "cloud.google.com/gke-tpu-partition-"
 	// nodePoolLabel is the GKE label for the node pool name.
-	nodePoolLabel = "cloud.google.com/gke-nodepool"
+	nodePoolLabel = k8s.GKENodePoolLabel
+	// machineFamilyLabel is the GKE label selecting a GCE machine family (used by NAP).
+	machineFamilyLabel = "cloud.google.com/machine-family"
+	// computeClassLabel is the GKE label selecting a custom ComputeClass.
+	computeClassLabel = "cloud.google.com/compute-class"
 	// placementPolicyNameLabel selects nodes carrying a named GCE compact placement or workload policy.
 	placementPolicyNameLabel = "cloud.google.com/placement-policy-name"
 	// placementGroupLabel is the GKE-managed compact placement group identifier used by NAP.
@@ -64,13 +75,6 @@ var namespaceGVR = schema.GroupVersionResource{
 	Group:    "",
 	Version:  "v1",
 	Resource: "namespaces",
-}
-
-// serviceAccountGVR defines the GroupVersionResource for core Kubernetes ServiceAccount resources.
-var serviceAccountGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "serviceaccounts",
 }
 
 // jobSetGVR defines the GroupVersionResource for JobSet resources.
@@ -136,6 +140,56 @@ var serviceGVR = schema.GroupVersionResource{
 	Resource: "services",
 }
 
+var crdGVR = schema.GroupVersionResource{
+	Group:    "apiextensions.k8s.io",
+	Version:  "v1",
+	Resource: "customresourcedefinitions",
+}
+
+var endpointSliceGVR = schema.GroupVersionResource{
+	Group:    "discovery.k8s.io",
+	Version:  "v1",
+	Resource: "endpointslices",
+}
+
+var priorityClassGVR = schema.GroupVersionResource{
+	Group:    "scheduling.k8s.io",
+	Version:  "v1",
+	Resource: "priorityclasses",
+}
+
+var limitRangeGVR = schema.GroupVersionResource{
+	Group:    "",
+	Version:  "v1",
+	Resource: "limitranges",
+}
+
+var resourceQuotaGVR = schema.GroupVersionResource{
+	Group:    "",
+	Version:  "v1",
+	Resource: "resourcequotas",
+}
+
+var storageClassGVR = schema.GroupVersionResource{
+	Group:    "storage.k8s.io",
+	Version:  "v1",
+	Resource: "storageclasses",
+}
+
+var csiDriverGVR = schema.GroupVersionResource{
+	Group:    "storage.k8s.io",
+	Version:  "v1",
+	Resource: "csidrivers",
+}
+
+func kueueGVR(version, resource string) schema.GroupVersionResource {
+	return schema.GroupVersionResource{
+		Group:    "kueue.x-k8s.io",
+		Version:  version,
+		Resource: resource,
+	}
+}
+
 // HTTPClient abstracts HTTP GET calls for testability and thread safety.
 type HTTPClient interface {
 	Get(url string) (*http.Response, error)
@@ -172,42 +226,138 @@ func (c DefaultMachineTypeClient) GetMachineType(project, zone, machineType stri
 
 // DefaultKubeClient implements KubeClient using the actual dynamic client.
 type DefaultKubeClient struct {
-	dynClient dynamic.Interface
+	dynClient        dynamic.Interface
+	kubeconfigLoader k8s.KubeconfigLoader
+	jobSetEnabled    func() bool
 }
 
 type DefaultExecutor struct{}
 
-type GKEOrchestrator struct {
-	executor                    Executor
-	projectID                   string
-	clusterZones                []string
-	nodePoolSAs                 []string
+// MachineAcceleratorCap describes an accelerator type and count attached to a GCE machine type.
+type MachineAcceleratorCap struct {
+	Count int    `json:"guestAcceleratorCount"`
+	Type  string `json:"guestAcceleratorType"`
+}
+
+// MachineTypeCap holds GCE machine type capacity metadata resolved from Compute Engine.
+type MachineTypeCap struct {
+	Accelerators []MachineAcceleratorCap `json:"accelerators"`
+	GuestCpus    int                     `json:"guestCpus"`
+	MemoryMb     int                     `json:"memoryMb"`
+}
+
+// cachedTopology stores a resolved topology and whether dynamic slicing was active for that lookup.
+type cachedTopology struct {
+	topology         string
+	isDynamicSlicing bool
+}
+
+// submissionSession holds per-submission transient state reset at the start of every SubmitJob call.
+// Keeping these fields isolated ensures reused GKEOrchestrator instances never leak stale inventory,
+// add-on decisions, slicing flags, or cluster-scoped caches across submissions.
+type submissionSession struct {
 	capacity                    ClusterCapacity
-	clusterDesc                 gkeCluster
-	dynClient                   dynamic.Interface
-	kubeClient                  KubeClient
-	namespace                   string
-	machineTypeClient           MachineTypeClient
 	acceleratorToMachineType    map[string]string
-	machineCapCache             map[string]MachineTypeCap
 	resolvedHeadNodePool        string
 	machineTypeToThreadsPerCore map[string]string
-	napEnabled                  bool
-	napLimits                   map[string]int64
+	capacityResolved            bool
+	capacityLocation            string
 	dynamicSlicingCache         map[string]bool
 	staticSlicingCache          map[string]bool
-	topologyCache               map[string]string
+	topologyCache               map[string]cachedTopology
+	discoveredTopologiesCache   map[string]map[string]bool
 	resourcePolicyCache         map[string]*GCEWorkloadPolicy
 	slicingTopologiesChecked    bool
 	slicingTopologiesDetected   bool
-	gkeCustomTemplatesPath      string
-	httpClient                  HTTPClient
-	httpOnce                    sync.Once
+	sliceAdmissionCheckChecked  bool
+	sliceAdmissionCheckDetected bool
+	localQueueClusterQueues     map[string]string
+	kueueAPIVer                 string
+	kueueTopologyAPIVer         string
+	// inspectedPVCs caches per-submit PVC metadata inspected during ValidateClusterMounts.
+	inspectedPVCs  map[string]pvcInspectResult
+	nfsAuthChecked bool
+	// inventory caches pure-Kubernetes node, slice, and label-scheme discovery results for the current run.
+	inventory *k8s.Inventory
+	// addons caches the resolved 3-state JobSet/Kueue matrix once per submission.
+	addons       addonPlan
+	githubProbed bool
+	githubOnline bool
+	// jobSetAPI* caches the lightweight /apis/jobset.x-k8s.io probe per kubeContext on 403 fallback paths.
+	jobSetAPIProbed  bool
+	jobSetAPIPresent bool
+	jobSetAPIContext string
+	// tpuSliceAPI* caches the lightweight /apis/slice.tpu.google.com probe per kubeContext when inventory is nil.
+	tpuSliceAPIChecked bool
+	tpuSliceAPIPresent bool
+	tpuSliceAPIContext string
+	// resourceFlavorsCached caches successful cluster-wide LIST resourceflavors results for the session.
+	resourceFlavorsCached bool
+	resourceFlavors       []unstructured.Unstructured
+}
+
+func newSubmissionSession() submissionSession {
+	return submissionSession{
+		acceleratorToMachineType:  make(map[string]string),
+		dynamicSlicingCache:       make(map[string]bool),
+		staticSlicingCache:        make(map[string]bool),
+		topologyCache:             make(map[string]cachedTopology),
+		discoveredTopologiesCache: make(map[string]map[string]bool),
+		resourcePolicyCache:       make(map[string]*GCEWorkloadPolicy),
+		localQueueClusterQueues:   make(map[string]string),
+		inspectedPVCs:             make(map[string]pvcInspectResult),
+	}
+}
+
+type GKEOrchestrator struct {
+	mode         orchestrator.Type
+	executor     Executor
+	projectID    string
+	clusterZones []string
+	clusterDesc  gkeCluster
+	// dynClient and kubeClient are initialized and mutated from a single goroutine;
+	// concurrent read fan-outs receive an already-resolved KubeClient value.
+	dynClient         dynamic.Interface
+	kubeClient        KubeClient
+	namespace         string
+	machineTypeClient MachineTypeClient
+	machineCapMu      sync.RWMutex
+	machineCapCache   map[string]MachineTypeCap
+	kueueVersionMu    sync.Mutex
+	napEnabled        bool
+	napLimits         map[string]int64
+	submissionSession
+	gkeCustomTemplatesPath string
+	httpClient             HTTPClient
+	httpOnce               sync.Once
 	// kubeconfigLoader reads the merged kubeconfig. nil means the default
 	// client-go loading rules (KUBECONFIG env or ~/.kube/config).
-	kubeconfigLoader kubeconfigLoader
+	kubeconfigLoader k8s.KubeconfigLoader
 	// kubeContext is the context set by configureKubectl; all kubectl and dynamic-client calls use it.
-	kubeContext string
+	kubeContext      string
+	dynClientManaged bool
+	dynClientContext string
+	k8sCluster       string
+	preflightClient  storagePreflightClient
+	// connectivity lazily probes outbound GitHub reachability once per run when an add-on install is considered.
+	connectivity *connectivityChecker
+	// isInteractiveFunc and promptLineFunc allow race-free test injection of TTY detection and 3-way prompt reads.
+	isInteractiveFunc func() bool
+	promptLineFunc    func(string) (string, bool)
+	// sliceTeardownTimeout, sliceTeardownInterval, and sleepFunc allow hermetic testing of CancelJob slice teardown wait.
+	sliceTeardownTimeout  time.Duration
+	sliceTeardownInterval time.Duration
+	sleepFunc             func(time.Duration)
+}
+
+// gceTPUHardwareResolver implements k8s.TPUHardwareResolver using GCE machine-type conventions.
+type gceTPUHardwareResolver struct{}
+
+type gceTPUFamilySpec struct {
+	canonical      string
+	normTokens     []string
+	shorthandBases []string
+	tpu7xChipRules bool
 }
 
 // Types for GetClusterInfo unmarshaling
@@ -243,53 +393,38 @@ func (c gkeClusterDescribe) String() string {
 	return sb.String()
 }
 
-// Types for ListVolumes unmarshaling
-type gkePVC struct {
-	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
-	} `json:"metadata"`
-	Spec struct {
-		StorageClassName *string `json:"storageClassName"`
-	} `json:"spec"`
-}
-
-type gkePVCList struct {
-	Items []gkePVC `json:"items"`
-}
-
-type k8sEndpointSliceList struct {
-	Items []struct {
-		Endpoints []struct {
-			Addresses  []string `json:"addresses"`
-			Conditions struct {
-				// Ready is a pointer because discovery/v1 treats an omitted condition as ready.
-				Ready *bool `json:"ready"`
-			} `json:"conditions"`
-		} `json:"endpoints"`
-	} `json:"items"`
-}
-
-func (eps *k8sEndpointSliceList) HasReadyEndpoint() bool {
-	for _, item := range eps.Items {
-		for _, ep := range item.Endpoints {
-			if (ep.Conditions.Ready == nil || *ep.Conditions.Ready) && len(ep.Addresses) > 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // permissionCheck is one `kubectl auth can-i <verb> <resource>` query.
 type permissionCheck struct {
 	verb     string
 	resource string
 }
 
+type SchedulingOptions struct {
+	PlacementPolicy     string
+	Topology            string
+	Scheduler           string
+	MachineType         string
+	IsTPU               bool
+	IsNAP               bool
+	ClusterNAPEnabled   bool
+	PinCPUMachine       bool
+	ExcludeAccelerators bool
+	NodeAffinityLabels  map[string]string
+	ExcludedNodePools   []string
+	IsDynamicSlicing    bool
+	IsStaticSlicing     bool
+	OmitGKENodePool     bool
+}
+
 type JobProfile struct {
-	IsCPUMachine  bool
-	CapacityCount int
+	IsCPUMachine bool
+	IsTPU        bool
+	// CapacityCount holds effective vCPUs (already adjusted via getEffectiveCPUs) when IsCPUMachine is true.
+	CapacityCount       int
+	MemoryMb            int
+	AllocatableCPUMilli int64
+	GPUResourceName     string
+	K8sPool             *k8s.PoolCapacity
 }
 
 type ManifestOptions struct {
@@ -298,7 +433,8 @@ type ManifestOptions struct {
 	CommandToRun                  string
 	ComputeType                   string
 	MachineType                   string
-	ResourcesString               string
+	CPURequest                    string
+	MemoryRequest                 string
 	ProjectID                     string
 	ClusterName                   string
 	ClusterLocation               string
@@ -314,6 +450,8 @@ type ManifestOptions struct {
 	PodFailurePolicy              string
 	ImagePullSecrets              string
 	ServiceAccountName            string
+	WorkloadLabels                string
+	PodLabels                     string
 	TopologyAnnotation            string
 	Topology                      string
 	PathwaysInstanceType          string
@@ -327,7 +465,10 @@ type ManifestOptions struct {
 	GCSFuseEnabled                bool
 	IsDynamicSlicing              bool
 	IsStaticSlicing               bool
+	DynamicTPUSlice               bool
 	IsCPUMachine                  bool
+	OmitGKENodePool               bool
+	K8sPool                       *k8s.PoolCapacity
 	Pathways                      orchestrator.PathwaysJobDefinition
 	IsPathwaysJob                 bool
 	GKEMTCEnabled                 bool
@@ -340,14 +481,31 @@ type ManifestOptions struct {
 	AdditionalManifests           []string
 }
 
+func (o ManifestOptions) isFractionalCPU() bool {
+	return o.IsCPUMachine && !o.IsPathwaysJob && (o.CPURequest != "" || o.MemoryRequest != "")
+}
+
 // StorageManager handles parsing and validation of storage mounts.
 type StorageManager struct {
 	orchestrator    *GKEOrchestrator
 	getFilestoreIP  func(ctx context.Context, projectID, location, nameOrIP string, isIP bool) (string, string, int64, error)
 	filestoreClient filestoreClient
 	instancesCache  []*filestorepb.Instance
-	preflightClient storagePreflightClient
 	now             func() time.Time // stamps last-claimed-at; nil means time.Now
+}
+
+type pvcInspectResult struct {
+	volumeName       string
+	storageClassName string
+	provisioner      string
+}
+
+type userPVCRequest struct {
+	claim       string
+	firstDest   string
+	firstRWSrc  string
+	firstRWDest string
+	needsRW     bool
 }
 
 type storagePreflightClient interface {
@@ -360,8 +518,8 @@ type storagePreflightClient interface {
 
 type gcpPreflightClient struct {
 	storage *gcs.Service
-	iam     *iamapi.Service
-	crm     *crm.Service
+	iam     func() (*iamapi.Service, error)
+	crm     func() (*crm.Service, error)
 }
 
 type iamBinding struct {
@@ -371,9 +529,10 @@ type iamBinding struct {
 
 // DataLocations is set only for custom dual-region buckets.
 type bucketLocation struct {
-	Location      string
-	LocationType  string
-	DataLocations []string
+	Location              string
+	LocationType          string
+	DataLocations         []string
+	HierarchicalNamespace bool
 }
 
 type profileMount struct {
@@ -406,9 +565,10 @@ type mountSegments struct {
 	ProfileSet bool
 }
 
-// mountBuildState maps generated PV name -> Pod volume name to de-duplicate gateways within a job.
+// mountBuildState maps generated PV/PVC keys -> Pod volume name to de-duplicate volumes within a job.
 type mountBuildState struct {
 	gatewayVolumeNames map[string]string
+	pvcNeedsSidecar    map[string]bool
 }
 
 // MountInfo represents parsed volume mount options
@@ -424,7 +584,28 @@ type MountInfo struct {
 	Attributes          map[string]string
 }
 
-type GCSFusePVPVCTemplateParams struct {
+type GatewayMetadataParams struct {
+	ManagedByLabel          string
+	ManagedByValue          string
+	StorageTypeLabel        string
+	StorageType             string
+	LastClaimedAtAnnotation string
+	LastClaimedAt           string
+	LastClaimedByAnnotation string
+	LastClaimedBy           string
+}
+
+type filestoreTemplateParams struct {
+	PVName    string
+	PVCName   string
+	Namespace string
+	Share     string
+	IP        string
+	Capacity  string
+	GatewayMetadataParams
+}
+
+type gcsFusePVPVCTemplateParams struct {
 	PVName           string
 	PVCName          string
 	Namespace        string
@@ -433,17 +614,11 @@ type GCSFusePVPVCTemplateParams struct {
 	VolumeHandle     string
 	MountOptions     []string
 	VolumeAttributes map[string]string
-	ManagedByLabel   string
-	ManagedByValue   string
-	StorageTypeLabel string
-	StorageType      string
-
-	LastClaimedAtAnnotation string
-	LastClaimedAt           string
-	LastClaimedByAnnotation string
-	LastClaimedBy           string
+	GatewayMetadataParams
 }
 
+// existingGatewayPV keeps yaml-only tags on Spec (except NFS) so gatewaySpecHash's json.Marshal(pv.Spec)
+// continues to hash Go field names and produce identical deterministic gateway PV/PVC names across upgrades.
 type existingGatewayPV struct {
 	Metadata struct {
 		Labels            map[string]string `yaml:"labels"`
@@ -459,6 +634,11 @@ type existingGatewayPV struct {
 			VolumeHandle     string            `yaml:"volumeHandle"`
 			VolumeAttributes map[string]string `yaml:"volumeAttributes"`
 		} `yaml:"csi"`
+		NFS *struct {
+			Path     string `yaml:"path" json:"path,omitempty"`
+			Server   string `yaml:"server" json:"server,omitempty"`
+			ReadOnly bool   `yaml:"readOnly" json:"readOnly,omitempty"`
+		} `yaml:"nfs" json:"nfs,omitempty"`
 	} `yaml:"spec"`
 	Status struct {
 		Phase string `yaml:"phase"`
@@ -481,7 +661,7 @@ type ClusterCapacity struct {
 	Flavors  map[string]FlavorCapacity
 }
 
-// Types for initializeJobSubmission unmarshaling
+// Types for GKE cluster metadata unmarshaling (gcloud container clusters describe)
 
 type gkeAccelerator struct {
 	AcceleratorCount json.Number `json:"acceleratorCount"`
@@ -498,13 +678,20 @@ type gkeTaint struct {
 	Effect string `json:"effect"`
 }
 
+type gkeReservationAffinity struct {
+	ConsumeReservationType string   `json:"consumeReservationType,omitempty"`
+	Key                    string   `json:"key,omitempty"`
+	Values                 []string `json:"values,omitempty"`
+}
+
 type gkeNodePoolConfig struct {
-	ServiceAccount          string                      `json:"serviceAccount"`
 	MachineType             string                      `json:"machineType"`
 	Accelerators            []gkeAccelerator            `json:"accelerators"`
 	AdvancedMachineFeatures *gkeAdvancedMachineFeatures `json:"advancedMachineFeatures,omitempty"`
 	Taints                  []gkeTaint                  `json:"taints"`
 	Labels                  map[string]string           `json:"labels,omitempty"`
+	Spot                    bool                        `json:"spot,omitempty"`
+	ReservationAffinity     *gkeReservationAffinity     `json:"reservationAffinity,omitempty"`
 }
 
 type gkeAutoscaling struct {
@@ -547,6 +734,7 @@ type gkeResourceLimit struct {
 type gkeClusterAutoscaling struct {
 	EnableNodeAutoprovisioning bool               `json:"enableNodeAutoprovisioning"`
 	ResourceLimits             []gkeResourceLimit `json:"resourceLimits"`
+	AutoprovisioningLocations  []string           `json:"autoprovisioningLocations,omitempty"`
 }
 
 type gkeCluster struct {
@@ -555,7 +743,7 @@ type gkeCluster struct {
 	Autoscaling                 gkeClusterAutoscaling        `json:"autoscaling"`
 	ControlPlaneEndpointsConfig *controlPlaneEndpointsConfig `json:"controlPlaneEndpointsConfig,omitempty"`
 	AddonsConfig                *gkeAddonsConfig             `json:"addonsConfig,omitempty"`
-	// Endpoint is the legacy top-level control-plane IP (public, or private for private clusters).
+	// Endpoint is the legacy top-level control-plane endpoint (IP, or DNS host when IP endpoints are disabled).
 	Endpoint             string                   `json:"endpoint,omitempty"`
 	MasterAuth           *gkeMasterAuth           `json:"masterAuth,omitempty"`
 	PrivateClusterConfig *gkePrivateClusterConfig `json:"privateClusterConfig,omitempty"`
@@ -585,6 +773,7 @@ type controlPlaneEndpointsConfig struct {
 }
 
 type ipEndpointsConfig struct {
+	Enabled              *bool  `json:"enabled,omitempty"`
 	EnablePublicEndpoint bool   `json:"enablePublicEndpoint,omitempty"`
 	PublicEndpoint       string `json:"publicEndpoint,omitempty"`
 	PrivateEndpoint      string `json:"privateEndpoint,omitempty"`
@@ -613,11 +802,13 @@ type JobSetStatus struct {
 }
 
 type jobSetInfo struct {
-	terminalState string
-	suspended     bool
-	firstJob      string
-	expectedPods  int
-	queried       bool
+	terminalState   string
+	suspended       bool
+	firstJob        string
+	expectedPods    int
+	expectedStreams int
+	queried         bool
+	isBatchJob      bool
 }
 
 func (info jobSetInfo) terminal() bool {
@@ -635,6 +826,16 @@ type EnvVar struct {
 	Name string
 	// Value is the environment variable value.
 	Value string
+}
+
+// EnvVars is the env list rendered into one container. The embedded workload templates call Has on the Env and
+// Pathways*Env fields to skip a default the user sets, so data rendered by those templates must expose them as
+// EnvVars.
+type EnvVars []EnvVar
+
+// Has reports whether the list sets the variable name.
+func (e EnvVars) Has(name string) bool {
+	return slices.ContainsFunc(e, func(v EnvVar) bool { return v.Name == name })
 }
 
 type jobSetTemplateData struct {
@@ -668,6 +869,8 @@ type jobSetTemplateData struct {
 	PodFailurePolicy              string
 	ImagePullSecrets              string
 	ServiceAccountName            string
+	WorkloadLabels                string
+	PodLabels                     string
 	TopologyAnnotation            string
 	SchedulerName                 string
 	SchedulingGates               string
@@ -685,11 +888,12 @@ type jobSetTemplateData struct {
 	PathwaysRMAddress             string // remote resource manager for the proxy (SPS client); empty means the local head
 	ExclusiveTopologyAnnotation   string
 	Verbose                       bool
-	Env                           []EnvVar
-	PathwaysProxyEnv              []EnvVar
-	PathwaysServerEnv             []EnvVar
-	PathwaysWorkerEnv             []EnvVar
+	Env                           EnvVars
+	PathwaysProxyEnv              EnvVars
+	PathwaysServerEnv             EnvVars
+	PathwaysWorkerEnv             EnvVars
 	IsTPU                         bool
+	TPUCommPortEnabled            bool
 	IsGPU                         bool
 	GKEMTCEnabled                 bool
 	GKEMTCRamdiskDirectory        string
@@ -711,29 +915,30 @@ type jobSetValidationSpec struct {
 	} `json:"spec"`
 }
 
-// Types for parsing kubectl get nodes -o json
-
-type kubernetesNodeList struct {
-	Items []kubernetesNode `json:"items"`
+type workloadManifestObject struct {
+	kind           string
+	jobName        string
+	objectMeta     metav1.ObjectMeta
+	jobLabels      map[string]string
+	jobAnnotations map[string]string
+	pfp            *batchv1.PodFailurePolicy
+	tmpl           *corev1.PodTemplateSpec
 }
 
-type kubernetesNode struct {
-	Metadata kubernetesNodeMetadata `json:"metadata"`
-	Status   kubernetesNodeStatus   `json:"status"`
+type tpuSliceManifestContract struct {
+	workloadLabelsYAML string
+	podLabelsYAML      string
+	topologyAnnotYAML  string
+	schedulerName      string
+	dynamicTPUSlice    bool
+	commPortEnabled    bool
 }
 
-type kubernetesNodeMetadata struct {
-	Name   string            `json:"name"`
-	Labels map[string]string `json:"labels"`
-}
-
-type kubernetesNodeStatus struct {
-	Conditions []kubernetesNodeCondition `json:"conditions"`
-}
-
-type kubernetesNodeCondition struct {
-	Type   string `json:"type"`
-	Status string `json:"status"`
+type sliceTeardownState struct {
+	sawSlices       bool
+	transientWarned bool
+	lastNamesKey    string
+	lastLogElapsed  time.Duration
 }
 
 type kueueWorkloadCondition struct {
@@ -776,35 +981,6 @@ type kueueWorkloadList struct {
 	Items []kueueWorkload `json:"items"`
 }
 
-type kueueDeployment struct {
-	Metadata struct {
-		Generation int64 `json:"generation"`
-	} `json:"metadata"`
-	Spec struct {
-		Replicas *int32 `json:"replicas"`
-		Paused   bool   `json:"paused"`
-		Template struct {
-			Spec struct {
-				Containers []struct {
-					Name  string `json:"name"`
-					Image string `json:"image"`
-				} `json:"containers"`
-			} `json:"spec"`
-		} `json:"template"`
-	} `json:"spec"`
-	Status struct {
-		ObservedGeneration int64 `json:"observedGeneration"`
-		Replicas           int32 `json:"replicas"`
-		UpdatedReplicas    int32 `json:"updatedReplicas"`
-		AvailableReplicas  int32 `json:"availableReplicas"`
-		Conditions         []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		} `json:"conditions"`
-	} `json:"status"`
-}
-
 // parsedReservation holds the extracted components of a GCE reservation URI/path.
 type parsedReservation struct {
 	Project  string
@@ -821,7 +997,7 @@ type parsedResourcePolicy struct {
 	Name    string
 }
 
-// reservationListItem represents an entry in the JSON response from gcloud compute reservations list.
+// reservationListItem represents the JSON response from gcloud compute reservations describe/list.
 type reservationListItem struct {
 	Zone                string `json:"zone"`
 	SpecificReservation struct {
@@ -940,4 +1116,123 @@ type spsJobSetView struct {
 			Ready int    `json:"ready"`
 		} `json:"replicatedJobsStatus"`
 	} `json:"status"`
+}
+
+// endpointMode identifies which control-plane endpoint a kubeconfig cluster entry targets.
+type endpointMode int
+
+const (
+	endpointModeUnknown endpointMode = iota
+	endpointModeIP                   // public/private IP; subject to authorized networks
+	endpointModeDNS                  // *.gke.goog; IAM-gated, bypasses authorized networks
+)
+
+// kubeContextCheck is the static verdict on an existing kubeconfig context.
+type kubeContextCheck struct {
+	contextName string
+	mode        endpointMode
+	reason      string // non-empty when the context must not be reused
+}
+
+// probeOutcome classifies a connectivity probe result.
+type probeOutcome int
+
+const (
+	probeOK           probeOutcome = iota
+	probeForbidden                 // reachable and authenticated; RBAC denies /version
+	probeConnectivity              // this endpoint is unreachable or untrusted from here
+	probeAuth                      // credentials are broken; another endpoint will not help
+	probeInvalid                   // empty/blank context name refused before running kubectl
+	probeUnknown
+)
+
+type kubectlServerVersion struct {
+	GitVersion string `json:"gitVersion"`
+}
+
+type kubectlVersionOutput struct {
+	ServerVersion *kubectlServerVersion `json:"serverVersion"`
+}
+
+// addonState represents the 3-state classification of an optional Kubernetes workload add-on (JobSet or Kueue),
+// plus an explicit Disabled state when pinned off by environment variable.
+type addonState int
+
+const (
+	addonStateUnknown addonState = iota
+	addonStateInstalled
+	addonStatePartial
+	addonStateMissing
+	addonStateDisabled
+)
+
+type jobSetAddonProbe struct {
+	state     addonState
+	crdExists bool
+	epReady   bool
+	epErr     error
+	checkedEP bool
+}
+
+type kueueAddonProbe struct {
+	state          addonState
+	crdExists      bool
+	dep            *appsv1.Deployment
+	depForbidden   bool
+	currentVersion string
+}
+
+type jobSetRawProbe struct {
+	ready        bool
+	probe        jobSetAddonProbe
+	crdExists    bool
+	crdForbidden bool
+	svcExists    bool
+	svcForbidden bool
+	epForbidden  bool
+}
+
+type kueueRawProbe struct {
+	crdInstalled bool
+	crdForbidden bool
+	dep          *appsv1.Deployment
+	depInstalled bool
+	depForbidden bool
+}
+
+type addonPlan struct {
+	resolved      bool
+	jobSetEnabled bool
+	kueueEnabled  bool
+}
+
+type addonActions struct {
+	installJobSet bool
+	installKueue  bool
+	upgradeKueue  bool
+}
+
+// connectivityChecker holds injectable environment and GitHub reachability probe hooks.
+// Per-submission probe results are cached in submissionSession (githubProbed/githubOnline).
+type connectivityChecker struct {
+	getenv func(string) string
+	probe  func(ctx context.Context) bool
+}
+
+type limitRangeSummary struct {
+	known       bool
+	defaults    map[corev1.ResourceName]bool
+	defaultReqs map[corev1.ResourceName]bool
+}
+
+type quotaRequirementCheck struct {
+	hardKey      corev1.ResourceName
+	resName      corev1.ResourceName
+	requireLimit bool
+}
+
+type cpuResourceGroupMatch struct {
+	rg            map[string]any
+	flavors       []any
+	firstAccelIdx int
 }
