@@ -15,6 +15,7 @@
 package job
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -90,6 +91,8 @@ var (
 	gkeNapReservation  string
 
 	envVars           []string
+	envFiles          []string
+	parsedEnvFileVars map[string]string
 	pathwaysProxyEnv  []string
 	pathwaysServerEnv []string
 	pathwaysWorkerEnv []string
@@ -159,6 +162,16 @@ and workload scheduling configurations like workload name, queue, nodes, and res
 			}
 		}
 
+		// Parse once here to fail fast before build prerequisites and avoid double-reading FIFOs/process substitutions.
+		parsedEnvFileVars = nil
+		if len(envFiles) > 0 {
+			var err error
+			parsedEnvFileVars, err = parseEnvFiles(envFiles)
+			if err != nil {
+				return err
+			}
+		}
+
 		if err := validateRestartOnExitCodes(restartOnExitCodes); err != nil {
 			return err
 		}
@@ -195,6 +208,7 @@ func init() {
 
 	SubmitCmd.Flags().StringArrayVar(&volumeStr, "mount", nil, "Volumes to mount (format: \"<src>;<dest>[;<mode>][;profile=<profile>][;options=<options>][;attributes=<k=v,...>]\", quoted so ';' does not split shell commands; <src> is gs://<bucket>[/<path>], filestore://<instance-or-ip>/<share>, nfs://<server>/<export>, <pvc-name>[/<sub-path>], or /host/path; mode can be 'ro' or 'rw', default 'ro'). profile=, options=, and attributes= apply to gs:// sources only; profile= selects a GKE GCSFuse storage profile (training, checkpointing or serving) and provisions a shared PV/PVC gateway instead of an inline CSI volume.")
 	SubmitCmd.Flags().StringArrayVar(&envVars, "env", []string{}, "Workload container env var in KEY=VALUE format (repeatable). Replaces matching gcluster defaults.")
+	SubmitCmd.Flags().StringArrayVar(&envFiles, "env-file", []string{}, "Path to a file of workload container env vars (repeatable; KEY=VALUE, # comments, blank lines, or bare KEY to inherit from the local environment). Later files override earlier ones; --env overrides --env-file, and both replace matching gcluster defaults.")
 
 	SubmitCmd.Flags().StringVarP(&workloadName, "name", "n", "", "Name of the workload to create. Required.")
 	SubmitCmd.Flags().StringVarP(&kueueQueueName, "queue", "q", "", "Name of the Kueue LocalQueue to submit the workload to. If empty, it will be auto-discovered.")
@@ -344,7 +358,7 @@ func runSubmitCmd(cmd *cobra.Command, args []string) error {
 	jobDef.Affinity = affinity
 	jobDef.MLDiagnosticsImage = resolvedMLDiagImg
 	jobDef.MLDiagnosticsTelemetryPort = resolvedMLDiagPort
-	jobDef.Env = parseEnvFlags(envVars)
+	jobDef.Env = mergeEnvMaps(parsedEnvFileVars, parseEnvFlags(envVars))
 
 	return orc.SubmitJob(jobDef)
 }
@@ -361,6 +375,80 @@ func parseEnvFlags(envs []string) map[string]string {
 		}
 	}
 	return res
+}
+
+func mergeEnvMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	res := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		res[k] = v
+	}
+	for k, v := range override {
+		res[k] = v
+	}
+	return res
+}
+
+func parseEnvFiles(paths []string) (map[string]string, error) {
+	var merged map[string]string
+	for _, path := range paths {
+		vars, err := parseEnvFile(path)
+		if err != nil {
+			return nil, err
+		}
+		merged = mergeEnvMaps(merged, vars)
+	}
+	return merged, nil
+}
+
+func parseEnvFile(path string) (map[string]string, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("--env-file path cannot be empty")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open env file %q: %w", path, err)
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.IsDir() {
+		return nil, fmt.Errorf("env file path %q is a directory", path)
+	}
+
+	res := make(map[string]string)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for lineNum := 1; scanner.Scan(); lineNum++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, hasEquals := strings.Cut(line, "=")
+		if !hasEquals {
+			if !validEnvKeyRegex.MatchString(key) {
+				// Avoid echoing the raw line in case a mistyped delimiter left a secret value in it.
+				return nil, fmt.Errorf("env file %q line %d: invalid entry (must be KEY=VALUE or a valid POSIX variable name)", path, lineNum)
+			}
+			envVal, ok := os.LookupEnv(key)
+			if !ok {
+				return nil, fmt.Errorf("env file %q line %d: environment variable %q is not set in the local environment", path, lineNum, key)
+			}
+			res[key] = envVal
+			continue
+		}
+		if key == "" {
+			return nil, fmt.Errorf("env file %q line %d: invalid environment variable key: key cannot be empty", path, lineNum)
+		}
+		if !validEnvKeyRegex.MatchString(key) {
+			return nil, fmt.Errorf("env file %q line %d: invalid environment variable name %q. Must conform to POSIX environment variable naming rules (letters, numbers, and underscores, cannot start with a digit)", path, lineNum, key)
+		}
+		res[key] = val
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read env file %q: %w", path, err)
+	}
+	return res, nil
 }
 
 func validateEnvFlags(envs []string) error {
