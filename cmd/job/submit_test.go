@@ -357,6 +357,9 @@ func resetJobFlags() {
 	detectedOrchestratorType = ""
 	pathways = orchestrator.PathwaysJobDefinition{}
 	parsedEnvFileVars = nil
+	parsedPathwaysProxyEnvFileVars = nil
+	parsedPathwaysServerEnvFileVars = nil
+	parsedPathwaysWorkerEnvFileVars = nil
 	resetCommandFlags(JobCmd)
 	nodeConstraint = make(map[string]string)
 }
@@ -2906,4 +2909,219 @@ func TestSubmitCmd_EnvFile_Errors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSubmitCmd_PathwaysEnvFiles(t *testing.T) {
+	setupSubmitTestEnv(t)
+	var mock *mockOrchestrator
+	gkeOrchestratorFactory = func() orchestrator.JobOrchestrator {
+		mock = &mockOrchestrator{}
+		return mock
+	}
+
+	t.Setenv("PW_PROXY_HOST_VAR", "proxy-from-shell")
+	t.Setenv("PW_SERVER_HOST_VAR", "server-from-shell")
+	t.Setenv("PW_WORKER_HOST_VAR", "worker-from-shell")
+
+	dir := t.TempDir()
+	writeFile := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	proxyFile1 := writeFile("proxy1.env", "# proxy comment\n\nPROXY_A=1\nPROXY_OVERRIDE_FILE=first\nPROXY_OVERRIDE_FLAG=file\nPW_PROXY_HOST_VAR\n")
+	proxyFile2 := writeFile("proxy2.env", "PROXY_OVERRIDE_FILE=second\nPROXY_B=2\n")
+	serverFile := writeFile("server.env", "SERVER_A=10\nSERVER_OVERRIDE_FLAG=file\nPW_SERVER_HOST_VAR\n")
+	workerFile := writeFile("worker.env", "WORKER_A=100\nWORKER_OVERRIDE_FLAG=file\nPW_WORKER_HOST_VAR\n")
+
+	_, err := executeCommand(JobCmd,
+		"submit",
+		"--pathways",
+		"--pathways-gcs-location", "gs://my-bucket",
+		"--name", "pw-envfile-test",
+		"--image", "busybox",
+		"--command", "echo hello",
+		"--compute-type", "n2-standard-4",
+		"--cluster", "test-cluster",
+		"--location", "test-location",
+		"--project", "test-project",
+		"--pathways-proxy-env-file", proxyFile1,
+		"--pathways-proxy-env-file", proxyFile2,
+		"--pathways-proxy-env", "PROXY_OVERRIDE_FLAG=flag",
+		"--pathways-server-env-file", serverFile,
+		"--pathways-server-env", "SERVER_OVERRIDE_FLAG=flag",
+		"--pathways-worker-env-file", workerFile,
+		"--pathways-worker-env", "WORKER_OVERRIDE_FLAG=flag",
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	wantProxy := map[string]string{
+		"PROXY_A":             "1",
+		"PROXY_B":             "2",
+		"PROXY_OVERRIDE_FILE": "second",
+		"PROXY_OVERRIDE_FLAG": "flag",
+		"PW_PROXY_HOST_VAR":   "proxy-from-shell",
+	}
+	wantServer := map[string]string{
+		"SERVER_A":             "10",
+		"SERVER_OVERRIDE_FLAG": "flag",
+		"PW_SERVER_HOST_VAR":   "server-from-shell",
+	}
+	wantWorker := map[string]string{
+		"WORKER_A":             "100",
+		"WORKER_OVERRIDE_FLAG": "flag",
+		"PW_WORKER_HOST_VAR":   "worker-from-shell",
+	}
+	if !maps.Equal(mock.SubmittedJob.Pathways.ProxyEnv, wantProxy) {
+		t.Errorf("ProxyEnv = %#v, want %#v", mock.SubmittedJob.Pathways.ProxyEnv, wantProxy)
+	}
+	if !maps.Equal(mock.SubmittedJob.Pathways.ServerEnv, wantServer) {
+		t.Errorf("ServerEnv = %#v, want %#v", mock.SubmittedJob.Pathways.ServerEnv, wantServer)
+	}
+	if !maps.Equal(mock.SubmittedJob.Pathways.WorkerEnv, wantWorker) {
+		t.Errorf("WorkerEnv = %#v, want %#v", mock.SubmittedJob.Pathways.WorkerEnv, wantWorker)
+	}
+}
+
+func TestSubmitCmd_PathwaysEnvFiles_MissingPathwaysFlag_Fails(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "pw.env")
+	if err := os.WriteFile(envFile, []byte("FOO=bar\n"), 0600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+
+	for _, flag := range []string{
+		"--pathways-proxy-env-file",
+		"--pathways-server-env-file",
+		"--pathways-worker-env-file",
+	} {
+		t.Run(flag, func(t *testing.T) {
+			setupSubmitTestEnv(t)
+			_, err := executeCommand(JobCmd,
+				"submit",
+				"--name", "no-pw-flag",
+				"--image", "busybox",
+				"--command", "echo hello",
+				"--compute-type", "n2-standard-4",
+				"--cluster", "test-cluster",
+				"--location", "test-location",
+				"--project", "test-project",
+				flag, envFile,
+			)
+			if err == nil || !strings.Contains(err.Error(), "pathways flags specified but --pathways flag is missing") {
+				t.Fatalf("got err = %v, want missing --pathways error", err)
+			}
+		})
+	}
+}
+
+func TestSubmitCmd_PathwaysEnvFiles_RunSPSWorkload(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "sps.env")
+	if err := os.WriteFile(envFile, []byte("FOO=bar\n"), 0600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+
+	for _, flag := range []string{"--pathways-server-env-file", "--pathways-worker-env-file"} {
+		t.Run("rejects_"+strings.TrimPrefix(flag, "--"), func(t *testing.T) {
+			setupSubmitTestEnv(t)
+			_, err := executeCommand(JobCmd,
+				"submit",
+				"--pathways",
+				"--pathways-run-sps-workload", "my-sps",
+				"--name", "sps-envfile",
+				"--command", "echo hello",
+				"--cluster", "test-cluster",
+				"--location", "test-location",
+				"--project", "test-project",
+				flag, envFile,
+			)
+			if err == nil || !strings.Contains(err.Error(), flag) {
+				t.Fatalf("got err = %v, want error mentioning %s", err, flag)
+			}
+		})
+	}
+
+	t.Run("allows_pathways-proxy-env-file", func(t *testing.T) {
+		setupSubmitTestEnv(t)
+		var mock *mockOrchestrator
+		gkeOrchestratorFactory = func() orchestrator.JobOrchestrator {
+			mock = &mockOrchestrator{}
+			return mock
+		}
+		_, err := executeCommand(JobCmd,
+			"submit",
+			"--pathways",
+			"--pathways-run-sps-workload", "my-sps",
+			"--name", "sps-envfile",
+			"--command", "echo hello",
+			"--cluster", "test-cluster",
+			"--location", "test-location",
+			"--project", "test-project",
+			"--pathways-proxy-env-file", envFile,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := map[string]string{"FOO": "bar"}
+		if !maps.Equal(mock.SubmittedJob.Pathways.ProxyEnv, want) {
+			t.Fatalf("ProxyEnv = %#v, want %#v", mock.SubmittedJob.Pathways.ProxyEnv, want)
+		}
+	})
+}
+
+func TestSubmitCmd_PathwaysEnvFiles_Errors(t *testing.T) {
+	t.Setenv("MISSING_PW_VAR", "")
+	_ = os.Unsetenv("MISSING_PW_VAR")
+
+	unsetFile := filepath.Join(t.TempDir(), "unset.env")
+	if err := os.WriteFile(unsetFile, []byte("MISSING_PW_VAR\n"), 0600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+
+	t.Run("empty_path_reports_specific_flag", func(t *testing.T) {
+		setupSubmitTestEnv(t)
+		_, err := executeCommand(JobCmd,
+			"submit",
+			"--pathways",
+			"--pathways-gcs-location", "gs://my-bucket",
+			"--name", "pw-envfile-err",
+			"--image", "busybox",
+			"--command", "echo hello",
+			"--compute-type", "n2-standard-4",
+			"--cluster", "test-cluster",
+			"--location", "test-location",
+			"--project", "test-project",
+			"--pathways-worker-env-file", "",
+		)
+		want := "--pathways-worker-env-file path cannot be empty"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got err = %v, want substring %q", err, want)
+		}
+	})
+
+	t.Run("unset_bare_key_fails", func(t *testing.T) {
+		setupSubmitTestEnv(t)
+		_, err := executeCommand(JobCmd,
+			"submit",
+			"--pathways",
+			"--pathways-gcs-location", "gs://my-bucket",
+			"--name", "pw-envfile-err",
+			"--image", "busybox",
+			"--command", "echo hello",
+			"--compute-type", "n2-standard-4",
+			"--cluster", "test-cluster",
+			"--location", "test-location",
+			"--project", "test-project",
+			"--pathways-server-env-file", unsetFile,
+		)
+		want := `line 1: environment variable "MISSING_PW_VAR" is not set in the local environment`
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got err = %v, want substring %q", err, want)
+		}
+	})
 }
