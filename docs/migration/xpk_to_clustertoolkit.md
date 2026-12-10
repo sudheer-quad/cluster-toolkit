@@ -226,7 +226,8 @@ Supported hardware shorthands (such as `v6e-4`, `v5e-8` / `v5litepod-8`, `v4-8`,
 | `--num-nodes <N>` | `--num-nodes <N>` | GPU/CPU jobs only. Omit `--num-nodes` for TPU jobs |
 | `--priority <PRIORITY>` | `--priority <PRIORITY>` | Kueue queue priority (`low`, `medium`, `high`) |
 | `--wait-for-job-completion` | `--await-job-completion` | Blocks CLI until job finishes |
-| `--env KEY=VAL` | `--env KEY=VAL` | Environment variables |
+| `--env KEY=VAL` | `--env KEY=VAL` | Environment variables (repeatable; overrides matching `--env-file` entries) |
+| `--env-file <FILE>` | `--env-file <FILE>` | Repeatable env file (`KEY=VALUE`, `#` comments, blank lines, or bare `KEY` inherited from exported shell env). Do not store secrets in plain-text env files; use Kubernetes `Secret` + `secretKeyRef`. For Pathways containers, use `--pathways-{proxy,server,worker}-env-file`. |
 | `--storage <NAME>` | `--mount "<SRC>;<DEST>[;<MODE>][;options=<OPTS>]"` | Inline storage mount (`gs://`, `filestore://`, `nfs://`, `<pvc-name>`, or `<pvc-name>/<sub-path>`). Mode defaults to `ro`. **Note**: `options=` is supported exclusively for GCS volumes (`gs://`) |
 | `--use-parallel-containers false` | `--gke-disable-parallel-containers` | Explicitly disables parallel containers on TPU v7/v7x hardware |
 | `--service-account <SA>` | `--service-account <SA>` | Kubernetes service account name |
