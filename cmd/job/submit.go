@@ -15,6 +15,7 @@
 package job
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -89,11 +90,19 @@ var (
 	gkeNapProvisioning string
 	gkeNapReservation  string
 
-	envVars           []string
-	pathwaysProxyEnv  []string
-	pathwaysServerEnv []string
-	pathwaysWorkerEnv []string
-	validEnvKeyRegex  = regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$")
+	envVars                         []string
+	envFiles                        []string
+	parsedEnvFileVars               map[string]string
+	pathwaysProxyEnv                []string
+	pathwaysProxyEnvFiles           []string
+	parsedPathwaysProxyEnvFileVars  map[string]string
+	pathwaysServerEnv               []string
+	pathwaysServerEnvFiles          []string
+	parsedPathwaysServerEnvFileVars map[string]string
+	pathwaysWorkerEnv               []string
+	pathwaysWorkerEnvFiles          []string
+	parsedPathwaysWorkerEnvFileVars map[string]string
+	validEnvKeyRegex                = regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$")
 )
 
 var SubmitCmd = &cobra.Command{
@@ -159,6 +168,29 @@ and workload scheduling configurations like workload name, queue, nodes, and res
 			}
 		}
 
+		// Parse once here to fail fast before build prerequisites and avoid double-reading FIFOs/process substitutions.
+		envFileTargets := []struct {
+			flag  string
+			paths []string
+			dest  *map[string]string
+		}{
+			{"--env-file", envFiles, &parsedEnvFileVars},
+			{"--pathways-proxy-env-file", pathwaysProxyEnvFiles, &parsedPathwaysProxyEnvFileVars},
+			{"--pathways-server-env-file", pathwaysServerEnvFiles, &parsedPathwaysServerEnvFileVars},
+			{"--pathways-worker-env-file", pathwaysWorkerEnvFiles, &parsedPathwaysWorkerEnvFileVars},
+		}
+		for _, target := range envFileTargets {
+			*target.dest = nil
+			if len(target.paths) == 0 {
+				continue
+			}
+			parsed, err := parseEnvFiles(target.flag, target.paths)
+			if err != nil {
+				return err
+			}
+			*target.dest = parsed
+		}
+
 		if err := validateRestartOnExitCodes(restartOnExitCodes); err != nil {
 			return err
 		}
@@ -195,6 +227,7 @@ func init() {
 
 	SubmitCmd.Flags().StringArrayVar(&volumeStr, "mount", nil, "Volumes to mount (format: \"<src>;<dest>[;<mode>][;profile=<profile>][;options=<options>][;attributes=<k=v,...>]\", quoted so ';' does not split shell commands; <src> is gs://<bucket>[/<path>], filestore://<instance-or-ip>/<share>, nfs://<server>/<export>, <pvc-name>[/<sub-path>], or /host/path; mode can be 'ro' or 'rw', default 'ro'). profile=, options=, and attributes= apply to gs:// sources only; profile= selects a GKE GCSFuse storage profile (training, checkpointing or serving) and provisions a shared PV/PVC gateway instead of an inline CSI volume.")
 	SubmitCmd.Flags().StringArrayVar(&envVars, "env", []string{}, "Workload container env var in KEY=VALUE format (repeatable). Replaces matching gcluster defaults.")
+	SubmitCmd.Flags().StringArrayVar(&envFiles, "env-file", []string{}, "Path to a file of workload container env vars (repeatable; KEY=VALUE, # comments, blank lines, or bare KEY to inherit from the local environment). Later files override earlier ones; --env overrides --env-file, and both replace matching gcluster defaults.")
 
 	SubmitCmd.Flags().StringVarP(&workloadName, "name", "n", "", "Name of the workload to create. Required.")
 	SubmitCmd.Flags().StringVarP(&kueueQueueName, "queue", "q", "", "Name of the Kueue LocalQueue to submit the workload to. If empty, it will be auto-discovered.")
@@ -236,8 +269,11 @@ func init() {
 	SubmitCmd.Flags().StringVar(&pathways.ServerArgs, "pathways-server-args", "", "Arbitrary additional command-line arguments to pass directly to the `pathways-rm` (resource manager) executable.")
 	SubmitCmd.Flags().StringVar(&pathways.WorkerArgs, "pathways-worker-args", "", "Arbitrary additional command-line arguments to pass directly to the `pathways-worker` executable.")
 	SubmitCmd.Flags().StringArrayVar(&pathwaysProxyEnv, "pathways-proxy-env", []string{}, "Pathways proxy container env var in KEY=VALUE format (repeatable). Replaces matching gcluster defaults.")
+	SubmitCmd.Flags().StringArrayVar(&pathwaysProxyEnvFiles, "pathways-proxy-env-file", []string{}, "Path to a file of Pathways proxy container env vars (repeatable; KEY=VALUE, # comments, blank lines, or bare KEY to inherit from the local environment). Later files override earlier ones; --pathways-proxy-env overrides --pathways-proxy-env-file, and both replace matching gcluster defaults.")
 	SubmitCmd.Flags().StringArrayVar(&pathwaysServerEnv, "pathways-server-env", []string{}, "Pathways server container env var in KEY=VALUE format (repeatable). Replaces matching gcluster defaults.")
+	SubmitCmd.Flags().StringArrayVar(&pathwaysServerEnvFiles, "pathways-server-env-file", []string{}, "Path to a file of Pathways server container env vars (repeatable; KEY=VALUE, # comments, blank lines, or bare KEY to inherit from the local environment). Later files override earlier ones; --pathways-server-env overrides --pathways-server-env-file, and both replace matching gcluster defaults.")
 	SubmitCmd.Flags().StringArrayVar(&pathwaysWorkerEnv, "pathways-worker-env", []string{}, "Pathways worker container env var in KEY=VALUE format (repeatable). Replaces matching gcluster defaults.")
+	SubmitCmd.Flags().StringArrayVar(&pathwaysWorkerEnvFiles, "pathways-worker-env-file", []string{}, "Path to a file of Pathways worker container env vars (repeatable; KEY=VALUE, # comments, blank lines, or bare KEY to inherit from the local environment). Later files override earlier ones; --pathways-worker-env overrides --pathways-worker-env-file, and both replace matching gcluster defaults.")
 	SubmitCmd.Flags().StringVar(&pathways.ColocatedPythonSidecarImage, "pathways-colocated-python-sidecar-image", "", "Optional colocated Python sidecar image sharing /tmp/sidecar with workers. Auto-matches public cloud-pathways server/proxy tags; pass matching image flags for custom or digest-only sidecars.")
 	SubmitCmd.Flags().StringVar(&pathways.HeadNodePool, "pathways-head-np", "", "The node pool to use for the Pathways head job. If empty, it will be auto-detected (looking for 'cpu-np' or 'pathways-np').")
 
@@ -344,7 +380,7 @@ func runSubmitCmd(cmd *cobra.Command, args []string) error {
 	jobDef.Affinity = affinity
 	jobDef.MLDiagnosticsImage = resolvedMLDiagImg
 	jobDef.MLDiagnosticsTelemetryPort = resolvedMLDiagPort
-	jobDef.Env = parseEnvFlags(envVars)
+	jobDef.Env = mergeEnvMaps(parsedEnvFileVars, parseEnvFlags(envVars))
 
 	return orc.SubmitJob(jobDef)
 }
@@ -361,6 +397,80 @@ func parseEnvFlags(envs []string) map[string]string {
 		}
 	}
 	return res
+}
+
+func mergeEnvMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	res := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		res[k] = v
+	}
+	for k, v := range override {
+		res[k] = v
+	}
+	return res
+}
+
+func parseEnvFiles(flagName string, paths []string) (map[string]string, error) {
+	var merged map[string]string
+	for _, path := range paths {
+		vars, err := parseEnvFile(flagName, path)
+		if err != nil {
+			return nil, err
+		}
+		merged = mergeEnvMaps(merged, vars)
+	}
+	return merged, nil
+}
+
+func parseEnvFile(flagName, path string) (map[string]string, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("%s path cannot be empty", flagName)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open env file %q: %w", path, err)
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.IsDir() {
+		return nil, fmt.Errorf("env file path %q is a directory", path)
+	}
+
+	res := make(map[string]string)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for lineNum := 1; scanner.Scan(); lineNum++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, hasEquals := strings.Cut(line, "=")
+		if !hasEquals {
+			if !validEnvKeyRegex.MatchString(key) {
+				// Avoid echoing the raw line in case a mistyped delimiter left a secret value in it.
+				return nil, fmt.Errorf("env file %q line %d: invalid entry (must be KEY=VALUE or a valid POSIX variable name)", path, lineNum)
+			}
+			envVal, ok := os.LookupEnv(key)
+			if !ok {
+				return nil, fmt.Errorf("env file %q line %d: environment variable %q is not set in the local environment", path, lineNum, key)
+			}
+			res[key] = envVal
+			continue
+		}
+		if key == "" {
+			return nil, fmt.Errorf("env file %q line %d: invalid environment variable key: key cannot be empty", path, lineNum)
+		}
+		if !validEnvKeyRegex.MatchString(key) {
+			return nil, fmt.Errorf("env file %q line %d: invalid environment variable name %q. Must conform to POSIX environment variable naming rules (letters, numbers, and underscores, cannot start with a digit)", path, lineNum, key)
+		}
+		res[key] = val
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read env file %q: %w", path, err)
+	}
+	return res, nil
 }
 
 func validateEnvFlags(envs []string) error {
@@ -420,9 +530,9 @@ func applyPathwaysSubmitDefaults(cmd *cobra.Command) {
 	if pathways.RunSPSWorkload != "" && !cmd.Flags().Changed("restarts") {
 		restarts = 0
 	}
-	pathways.ProxyEnv = parseEnvFlags(pathwaysProxyEnv)
-	pathways.ServerEnv = parseEnvFlags(pathwaysServerEnv)
-	pathways.WorkerEnv = parseEnvFlags(pathwaysWorkerEnv)
+	pathways.ProxyEnv = mergeEnvMaps(parsedPathwaysProxyEnvFileVars, parseEnvFlags(pathwaysProxyEnv))
+	pathways.ServerEnv = mergeEnvMaps(parsedPathwaysServerEnvFileVars, parseEnvFlags(pathwaysServerEnv))
+	pathways.WorkerEnv = mergeEnvMaps(parsedPathwaysWorkerEnvFileVars, parseEnvFlags(pathwaysWorkerEnv))
 }
 
 // isSPSTerminalRun reports whether --pathways-run-sps-workload runs the command on this machine (no image given).
@@ -460,7 +570,7 @@ func validatePathwaysFlags(cmd *cobra.Command) error {
 		}
 		return nil
 	}
-	if !reflect.DeepEqual(pathways, orchestrator.PathwaysJobDefinition{}) || len(pathwaysProxyEnv) > 0 || len(pathwaysServerEnv) > 0 || len(pathwaysWorkerEnv) > 0 || hasChangedPathwaysFlags(cmd) {
+	if !reflect.DeepEqual(pathways, orchestrator.PathwaysJobDefinition{}) || len(pathwaysProxyEnv) > 0 || len(pathwaysProxyEnvFiles) > 0 || len(pathwaysServerEnv) > 0 || len(pathwaysServerEnvFiles) > 0 || len(pathwaysWorkerEnv) > 0 || len(pathwaysWorkerEnvFiles) > 0 || hasChangedPathwaysFlags(cmd) {
 		return fmt.Errorf("pathways flags specified but --pathways flag is missing")
 	}
 	return nil
@@ -501,7 +611,9 @@ var unsupportedRunSPSWorkloadFlags = []string{
 	"pathways-server-args",
 	"pathways-worker-args",
 	"pathways-server-env",
+	"pathways-server-env-file",
 	"pathways-worker-env",
+	"pathways-worker-env-file",
 	"pathways-elastic-slices",
 	"pathways-max-slice-restarts",
 	"gke-mtc-enabled",
