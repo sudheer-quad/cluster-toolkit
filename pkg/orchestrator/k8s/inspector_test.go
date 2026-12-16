@@ -16,6 +16,7 @@ package k8s
 
 import (
 	"encoding/json"
+	"errors"
 	"hpc-toolkit/pkg/orchestrator"
 	"hpc-toolkit/pkg/orchestrator/internal/k8stest"
 	"hpc-toolkit/pkg/shell"
@@ -158,9 +159,10 @@ func TestOpenInspectOutput_UnwritableCWDFallback(t *testing.T) {
 }
 
 func TestHasKueueInstalledFailsOpen(t *testing.T) {
-	c := newMockedTestClient(k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-		"kubectl get --raw /apis/kueue.x-k8s.io --request-timeout=10s": {{ExitCode: 1, Stderr: "Unable to connect to the server: timeout"}},
-	}))
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	c.KubeClient = &k8stest.MockKubeClient{
+		APIGroupErrs: map[string]error{"kueue.x-k8s.io": errors.New("Unable to connect to the server: timeout")},
+	}
 	if !c.HasKueueInstalled() {
 		t.Errorf("expected HasKueueInstalled() to fail open (true) on transient error")
 	}
@@ -322,7 +324,6 @@ func TestInspectClusterAndWorkload_TPUSliceObservability(t *testing.T) {
 			corev1.Event{InvolvedObject: corev1.ObjectReference{Name: "my-job-main-job-0"}, Reason: "Provisioning", Message: "Waiting for gang capacity"},
 		)
 		mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			"kubectl get --raw /apis/" + TPUSliceAPIGroupVersion:                                                     {{ExitCode: 0, Stdout: "{}"}},
 			"kubectl describe jobsets my-job -n ml":                                                                  {{ExitCode: 0, Stdout: "jobset-details"}},
 			"kubectl get " + TPUSliceResource + " -o json " + KubectlReadTimeout:                                     {{ExitCode: 0, Stdout: sliceListJSON}},
 			"kubectl get " + TPUSliceResource + " -o wide -- my-job-main-job-0 my-job-main-job-1":                    {{ExitCode: 0, Stdout: "NAME\nmy-job-main-job-0\nmy-job-main-job-1\n"}},
@@ -332,6 +333,10 @@ func TestInspectClusterAndWorkload_TPUSliceObservability(t *testing.T) {
 			"kubectl describe pods -l jobset.sigs.k8s.io/jobset-name=my-job -n ml":                                   {{ExitCode: 0, Stdout: "pods-desc"}},
 		})
 		c := newMockedTestClient(mockExec)
+		c.KubeClient = &k8stest.MockKubeClient{
+			Namespace: "default",
+			APIGroups: map[string]bool{TPUSliceAPIGroupVersion: true},
+		}
 		c.KubeContext = "tpu-slice-ctx"
 
 		var buf strings.Builder
@@ -363,7 +368,6 @@ func TestInspectClusterAndWorkload_TPUSliceObservability(t *testing.T) {
 		sliceListJSON := `{"items":[{"metadata":{"name":"static-r13"},"spec":{"type":"tpu7x","topology":"2x2x2","partitionIds":["p1"]},"status":{"conditions":[{"type":"Ready","status":"True","reason":"READY"}]}}]}`
 		jobSetJSON := `{"spec":{"replicatedJobs":[{"name":"main-job","template":{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"tpu.google.com/slice-name","operator":"In","values":["static-r13","static-r14","--bad-flag"]}]}]}}}}}}}}]}}`
 		mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			"kubectl get --raw /apis/" + TPUSliceAPIGroupVersion:                                                     {{ExitCode: 0, Stdout: "{}"}},
 			"kubectl describe jobsets static-job -n ml":                                                              {{ExitCode: 0, Stdout: "jobset-details"}},
 			"kubectl get " + TPUSliceResource + " -o json " + KubectlReadTimeout:                                     {{ExitCode: 0, Stdout: sliceListJSON}},
 			"kubectl get jobsets.jobset.x-k8s.io -n ml -o json " + KubectlReadTimeout + " -- static-job":             {{ExitCode: 0, Stdout: jobSetJSON}},
@@ -373,6 +377,10 @@ func TestInspectClusterAndWorkload_TPUSliceObservability(t *testing.T) {
 			"kubectl describe pods -l jobset.sigs.k8s.io/jobset-name=static-job -n ml":                               {{ExitCode: 0, Stdout: "pods-desc"}},
 		})
 		c := newMockedTestClient(mockExec)
+		c.KubeClient = &k8stest.MockKubeClient{
+			Namespace: "default",
+			APIGroups: map[string]bool{TPUSliceAPIGroupVersion: true},
+		}
 		c.KubeContext = "tpu-slice-ctx"
 
 		var buf strings.Builder

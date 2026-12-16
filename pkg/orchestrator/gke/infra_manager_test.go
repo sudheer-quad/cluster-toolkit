@@ -1696,13 +1696,8 @@ func makeAddonMatrixKubeClient(jsState, kueueState testAddonState) *k8stest.Mock
 	}
 }
 
-func makeAddonMatrixResponses(canIAllowed bool) map[string][]shell.CommandResult {
-	canIOut := "no\n"
-	if canIAllowed {
-		canIOut = "yes\n"
-	}
+func makeAddonMatrixResponses(_ bool) map[string][]shell.CommandResult {
 	return map[string][]shell.CommandResult{
-		"kubectl auth can-i":     slices.Repeat([]shell.CommandResult{{ExitCode: 0, Stdout: canIOut}}, 12),
 		"kubectl apply":          slices.Repeat([]shell.CommandResult{{ExitCode: 0, Stdout: "applied"}}, 8),
 		"kubectl rollout status": slices.Repeat([]shell.CommandResult{{ExitCode: 0, Stdout: "rolled out"}}, 4),
 		"kubectl delete -f":      slices.Repeat([]shell.CommandResult{{ExitCode: 0}}, 4),
@@ -2240,10 +2235,7 @@ func TestResolveClusterAddons_OutdatedKueueDeclinedBeforeJobSetInstallAndCRDPres
 		t.Cleanup(func() { shell.PromptYesNo = origPrompt })
 		shell.PromptYesNo = func(string) bool { return false }
 
-		canIYes := slices.Repeat([]shell.CommandResult{{ExitCode: 0, Stdout: "yes"}}, 10)
-		mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			"kubectl auth can-i": canIYes,
-		})
+		mockExec := k8stest.NewMockExecutor(nil)
 		orc := newTestGKEOrchestrator(mockExec)
 		setTestMode(orc, orchestrator.TypeGKE)
 		orc.client.KubeClient = &k8stest.MockKubeClient{

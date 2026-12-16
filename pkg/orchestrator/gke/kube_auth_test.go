@@ -1469,12 +1469,10 @@ func newTypeK8sInspectMockExecutor() *k8stest.MockExecutor {
 	okPod := shell.CommandResult{ExitCode: 0, Stdout: "workload-container\n"}
 	okJobSet := shell.CommandResult{ExitCode: 0, Stdout: "\tFalse\tmain-job\n1 1\tworkload-container\n"}
 	return k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-		"kubectl get --raw /apis/kueue.x-k8s.io":  {{ExitCode: 0, Stdout: "{}"}},
-		"kubectl get --raw /apis/jobset.x-k8s.io": {{ExitCode: 0, Stdout: "{}"}},
-		"kubectl get nodes -o wide":               {{ExitCode: 0, Stdout: "NAME STATUS\n"}},
-		"kubectl get nodes -o json":               {{ExitCode: 0, Stdout: `{"items":[]}`}},
-		"kubectl get pods -n ml-ns":               {okPod, okPod, okPod},
-		"kubectl get jobsets -n ml-ns -o wide":    {{ExitCode: 0, Stdout: "NAME\n"}},
+		"kubectl get nodes -o wide":            {{ExitCode: 0, Stdout: "NAME STATUS\n"}},
+		"kubectl get nodes -o json":            {{ExitCode: 0, Stdout: `{"items":[]}`}},
+		"kubectl get pods -n ml-ns":            {okPod, okPod, okPod},
+		"kubectl get jobsets -n ml-ns -o wide": {{ExitCode: 0, Stdout: "NAME\n"}},
 		"kubectl get jobs -l gcluster.google.com/workload,!jobset.sigs.k8s.io/jobset-name": {{ExitCode: 0, Stdout: "NAME\n"}},
 		"kubectl get jobsets.jobset.x-k8s.io sample-job":                                   {okJobSet, okJobSet},
 		"kubectl describe ": {okDescribe, okDescribe, okDescribe, okDescribe, okDescribe},
@@ -1486,7 +1484,17 @@ func newTypeK8sInspectMockExecutor() *k8stest.MockExecutor {
 
 func TestTypeK8s_ZeroGCloudAcrossLifecycle(t *testing.T) {
 	var listHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/" + k8s.TPUSliceAPIGroupVersion:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("404 page not found\n"))
+			return
+		case "/apis/kueue.x-k8s.io", "/apis/jobset.x-k8s.io":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"kind":"APIGroup"}`))
+			return
+		}
 		listHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"apiVersion":"jobset.x-k8s.io/v1alpha2","kind":"JobSetList","items":[]}`))
