@@ -45,6 +45,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
@@ -1747,29 +1748,51 @@ func TestGCSFuseProfile_ExistingGatewayPVCheck(t *testing.T) {
 		"status": {"phase": "Bound"}
 	}`
 
-	// The mock fails any command it has no response for, so a missing del response makes a delete attempt an error.
-	newSM := func(pvJSON string, pvErr error, del, wait, gone []shell.CommandResult) *k8s.StorageManager {
-		exec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			"kubectl delete pv " + pvName + " --ignore-not-found --wait=true --timeout=60s":           del,
-			"kubectl wait --for=delete pv/" + pvName + " --timeout=" + "2m0s":                         wait,
-			"kubectl get pv " + pvName + " --ignore-not-found " + k8s.KubectlReadTimeout + " -o name": gone,
-		})
-		kc := &k8stest.MockKubeClient{
-			Namespace: "default",
-			Objects:   map[string][]unstructured.Unstructured{},
-			GetErrs:   map[string]error{},
-		}
-		if pvErr != nil {
-			kc.GetErrs["persistentvolumes/"+pvName] = pvErr
-		} else if strings.TrimSpace(pvJSON) != "" {
+	newSM := func(pvJSON string, pvErr, delErr, pollErr error, staysAlive bool) (*k8s.StorageManager, *k8stest.MockExecutor) {
+		exec := k8stest.NewMockExecutor(nil)
+		var pvObj *unstructured.Unstructured
+		if strings.TrimSpace(pvJSON) != "" {
 			obj := k8stest.UnstructuredFromJSON(t, pvJSON)
 			obj.SetName(pvName)
-			kc.Objects["persistentvolumes"] = []unstructured.Unstructured{obj}
+			pvObj = &obj
 		}
+		var calls int
+		kc := &k8stest.MockKubeClient{
+			Namespace: "default",
+		}
+		if delErr != nil {
+			kc.DeleteErrs = map[string]error{"persistentvolumes": delErr}
+		}
+		kc.GetFunc = func(gvr schema.GroupVersionResource, _, name string) (*unstructured.Unstructured, error) {
+			if gvr != k8s.PVGVR || name != pvName {
+				return nil, apierrors.NewNotFound(gvr.GroupResource(), name)
+			}
+			calls++
+			if calls == 1 {
+				if pvErr != nil {
+					return nil, pvErr
+				}
+				if pvObj == nil {
+					return nil, apierrors.NewNotFound(k8s.PVGVR.GroupResource(), pvName)
+				}
+				return pvObj.DeepCopy(), nil
+			}
+			if pollErr != nil {
+				return nil, pollErr
+			}
+			if staysAlive {
+				return pvObj.DeepCopy(), nil
+			}
+			return nil, apierrors.NewNotFound(k8s.PVGVR.GroupResource(), pvName)
+		}
+		now := time.Date(2026, 9, 24, 18, 0, 0, 0, time.UTC)
 		g := newTestGKEOrchestrator(exec)
 		g.client.KubeClient = kc
 		g.client.Namespace = "default"
-		return g.newStorageManager()
+		g.client.SleepFunc = func(d time.Duration) { now = now.Add(d) }
+		sm := g.newStorageManager()
+		sm.Now = func() time.Time { return now }
+		return sm, exec
 	}
 
 	forbiddenErr := apierrors.NewForbidden(k8s.PVGVR.GroupResource(), pvName, errors.New(`persistentvolumes "x" is forbidden: User cannot get resource "persistentvolumes"`))
@@ -1777,9 +1800,9 @@ func TestGCSFuseProfile_ExistingGatewayPVCheck(t *testing.T) {
 		name       string
 		pvJSON     string
 		pvErr      error
-		del        []shell.CommandResult
-		wait       []shell.CommandResult
-		gone       []shell.CommandResult
+		delErr     error
+		pollErr    error
+		staysAlive bool
 		dryRun     bool
 		wantErr    []string // substrings; nil means success
 		forbidSubs []string // substrings that must NOT appear in the error
@@ -1787,18 +1810,14 @@ func TestGCSFuseProfile_ExistingGatewayPVCheck(t *testing.T) {
 		{name: "absent PV"},
 		{name: "matching Bound PV", pvJSON: matchingPVJSON},
 		{name: "mismatched PV", pvJSON: mismatchedPVJSON, wantErr: []string{"already exists with different settings", `namespace "default"`, "kubectl describe pvc " + pvcName + " -n default", "kubectl delete pvc " + pvcName + " -n default && kubectl delete pv " + pvName, "Bucket data is not affected"}},
-		{name: "Terminating PV is waited out, then recreated", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{}}},
-		{name: "Terminating PV that outlives the wait explains pending deletion", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stdout: "Timed out waiting for the condition"}}, gone: []shell.CommandResult{{Stdout: "persistentvolume/" + pvName + "\n"}}, wantErr: []string{"is being deleted", "PVC default/" + pvcName, "kubectl describe pvc " + pvcName + " -n default", "kubectl delete pvc " + pvcName + " -n default --ignore-not-found"}},
-		{name: "Terminating PV wait deadline exceeded explains pending deletion", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "context deadline exceeded"}}, gone: []shell.CommandResult{{Stdout: "persistentvolume/" + pvName + "\n"}}, wantErr: []string{"is being deleted", "PVC default/" + pvcName, "kubectl describe pvc " + pvcName + " -n default", "kubectl delete pvc " + pvcName + " -n default --ignore-not-found"}},
-		{name: "Terminating PV wait forbidden with trailing timeout surfaces wait stderr", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "E0101 reflector.go:1] persistentvolumes \"" + pvName + "\" is forbidden: User cannot watch\nerror: timed out waiting for the condition on persistentvolumes/" + pvName}}, gone: []shell.CommandResult{{Stdout: "persistentvolume/" + pvName + "\n"}}, wantErr: []string{"failed to wait for gateway PV", "is forbidden: User cannot watch"}, forbidSubs: []string{"waiting for PVC"}},
-		{name: "Terminating PV wait stream error with trailing timeout surfaces wait stderr", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "error: An error occurred while waiting for the object to be deleted: internal error\nerror: timed out waiting for the condition on persistentvolumes/" + pvName}}, gone: []shell.CommandResult{{Stdout: "persistentvolume/" + pvName + "\n"}}, wantErr: []string{"failed to wait for gateway PV", "An error occurred while waiting"}, forbidSubs: []string{"waiting for PVC"}},
-		{name: "Terminating PV wait non-timeout error surfaces wait stderr", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "Unable to connect to the server: x509: certificate signed by unknown authority"}}, gone: []shell.CommandResult{{Stdout: "persistentvolume/" + pvName + "\n"}}, wantErr: []string{"failed to wait for gateway PV", "x509: certificate signed by unknown authority"}, forbidSubs: []string{"waiting for PVC"}},
-		{name: "Terminating PV wait and follow-up get failure surfaces both errors", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "timed out"}}, gone: []shell.CommandResult{{ExitCode: 1, Stdout: "forbidden"}}, wantErr: []string{"failed to verify deletion of gateway PV", "timed out", "forbidden"}, forbidSubs: []string{"waiting for PVC"}},
-		{name: "Terminating PV already gone when the wait fails", pvJSON: terminatingPVJSON, wait: []shell.CommandResult{{ExitCode: 1, Stderr: "not found"}}, gone: []shell.CommandResult{{}}},
+		{name: "Terminating PV is waited out, then recreated", pvJSON: terminatingPVJSON},
+		{name: "Terminating PV that outlives the wait explains pending deletion", pvJSON: terminatingPVJSON, staysAlive: true, wantErr: []string{"is being deleted", "PVC default/" + pvcName, "kubectl describe pvc " + pvcName + " -n default", "kubectl delete pvc " + pvcName + " -n default --ignore-not-found"}},
+		{name: "Terminating PV poll forbidden error surfaces error", pvJSON: terminatingPVJSON, pollErr: forbiddenErr, wantErr: []string{"failed to wait for gateway PV", "is forbidden"}, forbidSubs: []string{"waiting for PVC"}},
+		{name: "Terminating PV poll transport error surfaces error", pvJSON: terminatingPVJSON, pollErr: errors.New("x509: certificate signed by unknown authority"), wantErr: []string{"failed to wait for gateway PV", "x509: certificate signed by unknown authority"}, forbidSubs: []string{"waiting for PVC"}},
 		{name: "unmanaged Released PV is left to the user", pvJSON: releasedPVJSON, wantErr: []string{"already exists in Released state", "will not delete it", "kubectl delete pv " + pvName}},
-		{name: "managed Released PV is deleted and recreated", pvJSON: managedReleasedPVJSON, del: []shell.CommandResult{{}}},
-		{name: "managed Released PV delete failure", pvJSON: managedReleasedPVJSON, del: []shell.CommandResult{{ExitCode: 1, Stderr: "forbidden"}}, wantErr: []string{"failed to delete stale gateway PV", "forbidden"}},
-		{name: "managed Released PV delete failure without stderr surfaces stdout", pvJSON: managedReleasedPVJSON, del: []shell.CommandResult{{ExitCode: 1, Stdout: "webhook denied delete"}}, wantErr: []string{"failed to delete stale gateway PV", "webhook denied delete"}},
+		{name: "managed Released PV is deleted and recreated", pvJSON: managedReleasedPVJSON},
+		{name: "managed Released PV delete failure", pvJSON: managedReleasedPVJSON, delErr: errors.New("forbidden"), wantErr: []string{"failed to delete stale gateway PV", "forbidden"}},
+		{name: "managed Released PV delete timeout surfaces error", pvJSON: managedReleasedPVJSON, staysAlive: true, wantErr: []string{"timed out", "stale gateway PV"}},
 		{name: "dry-run skips cluster check", pvJSON: mismatchedPVJSON, dryRun: true},
 		{name: "API failure fails fast", pvErr: forbiddenErr, wantErr: []string{"failed to inspect existing gateway PV", "is forbidden"}},
 		{name: "malformed PV schema fails fast", pvJSON: `{"spec":{"capacity":"not-a-map"}}`, wantErr: []string{"failed to parse existing gateway PV"}},
@@ -1809,7 +1828,11 @@ func TestGCSFuseProfile_ExistingGatewayPVCheck(t *testing.T) {
 			if tc.dryRun {
 				job.DryRunManifest = "out.yaml"
 			}
-			_, _, err := newSM(tc.pvJSON, tc.pvErr, tc.del, tc.wait, tc.gone).ProcessMounts([]string{"gs://bkt;/data;profile=training"}, job)
+			sm, exec := newSM(tc.pvJSON, tc.pvErr, tc.delErr, tc.pollErr, tc.staysAlive)
+			_, _, err := sm.ProcessMounts([]string{"gs://bkt;/data;profile=training"}, job)
+			if len(exec.Calls) != 0 {
+				t.Errorf("expected 0 kubectl subprocess calls, got %v", exec.Calls)
+			}
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -3411,9 +3434,7 @@ func TestProcessMounts_NFSGatewayRendering(t *testing.T) {
 	trailingIPv6PVC := k8s.NFSGatewayPVCName("fd12:1::", "share")
 	trailingIPv6PV := trailingIPv6PVC + "-team-ns"
 
-	mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-		k8stest.NFSCanICmd: {{ExitCode: 0, Stdout: "yes\n"}},
-	})
+	mockExec := k8stest.NewMockExecutor(nil)
 	sm := newTestGKEOrchestrator(mockExec).newStorageManager()
 	sm.Now = func() time.Time { return fixedTime }
 	job := orchestrator.JobDefinition{WorkloadName: "train-job", GKENamespace: "team-ns"}
@@ -3503,82 +3524,69 @@ func TestProcessMounts_CustomFilestoreTemplateParseAndExecuteErrors(t *testing.T
 func TestProcessMounts_NFSRBACAndValidation(t *testing.T) {
 	t.Run("fails fast on RBAC denial and distinguishes non-RBAC errors", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			kubeContext string
-			res         shell.CommandResult
-			wantSub     string
-			forbidSub   string
+			name      string
+			allowed   bool
+			checkErr  error
+			wantSub   string
+			forbidSub string
 		}{
 			{
-				name:      "plain no denial",
-				res:       shell.CommandResult{ExitCode: 1, Stdout: "no\n"},
+				name:      "SSAR denied explains PVC alternative",
+				allowed:   false,
 				wantSub:   `--mount "<pvc-name>;<dest>"`,
-				forbidSub: "returned no (no)",
+				forbidSub: "failed to verify",
 			},
 			{
-				name:      "plain no denial falls back to stderr detail",
-				res:       shell.CommandResult{ExitCode: 1, Stdout: "no\n", Stderr: "rbac denied"},
-				wantSub:   "returned no (rbac denied)",
-				forbidSub: "returned no (no)",
-			},
-			{
-				name:        "no with authorizer reason includes pinned context",
-				kubeContext: "ctx-prod",
-				res:         shell.CommandResult{ExitCode: 1, Stdout: "no - user lacks cluster role\n"},
-				wantSub:     "kubectl --context ctx-prod auth can-i create persistentvolumes --all-namespaces` returned no (user lacks cluster role)",
-				forbidSub:   "returned no (no -",
-			},
-			{
-				name:      "non-RBAC connectivity error from stderr",
-				res:       shell.CommandResult{ExitCode: 1, Stderr: "Unable to connect to the server: i/o timeout"},
+				name:      "non-RBAC connectivity error",
+				checkErr:  errors.New("Unable to connect to the server: i/o timeout"),
 				wantSub:   "failed to verify cluster-scoped PersistentVolume create permission",
-				forbidSub: "returned no",
+				forbidSub: "SelfSubjectAccessReview denied",
 			},
 			{
-				name:      "stdout starting with 'no ' is not misclassified as denial",
-				res:       shell.CommandResult{ExitCode: 1, Stdout: "no configuration has been provided"},
-				wantSub:   "no configuration has been provided",
-				forbidSub: "returned no",
-			},
-			{
-				name:      "empty stdout and stderr falls back to res.Err",
-				res:       shell.CommandResult{ExitCode: 1, Err: fmt.Errorf("exec: kubectl not found")},
-				wantSub:   "exec: kubectl not found",
-				forbidSub: "returned no",
-			},
-			{
-				name:      "empty stdout stderr and nil Err falls back to exit code",
-				res:       shell.CommandResult{ExitCode: 127},
-				wantSub:   "exit code 127",
-				forbidSub: "returned no",
+				name:      "SSAR evaluation error",
+				checkErr:  errors.New("SelfSubjectAccessReview evaluation error: webhook unavailable"),
+				wantSub:   "webhook unavailable",
+				forbidSub: "SelfSubjectAccessReview denied",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{k8stest.NFSCanICmd: {tc.res}})
+				mockExec := k8stest.NewMockExecutor(nil)
 				orc := newTestGKEOrchestrator(mockExec)
-				orc.client.KubeContext = tc.kubeContext
+				orc.client.KubeClient = &k8stest.MockKubeClient{
+					Namespace: "default",
+					CheckAccessFunc: func(_ context.Context, verb, group, resource, namespace string) (bool, error) {
+						if verb != "create" || group != "" || resource != "persistentvolumes" || namespace != "" {
+							t.Errorf("unexpected CheckAccess(%q, %q, %q, %q)", verb, group, resource, namespace)
+						}
+						return tc.allowed, tc.checkErr
+					},
+				}
 				sm := orc.newStorageManager()
 				err := sm.ValidateClusterMounts(orchestrator.JobDefinition{RawMounts: []string{"nfs://nfs.corp.local/datasets;/data"}})
 				if err == nil || !strings.Contains(err.Error(), tc.wantSub) || strings.Contains(err.Error(), tc.forbidSub) {
 					t.Fatalf("got err=%v, want %q and not %q", err, tc.wantSub, tc.forbidSub)
 				}
+				if len(mockExec.Calls) != 0 {
+					t.Errorf("expected 0 kubectl calls, got %v", mockExec.Calls)
+				}
 			})
 		}
 	})
 
-	t.Run("ProcessMounts propagates NFS can-i denial and resolveNamespace errors", func(t *testing.T) {
-		mockDeny := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			k8stest.NFSCanICmd: {{ExitCode: 1, Stdout: "no\n"}},
-		})
-		smDeny := (newTestGKEOrchestrator(mockDeny)).newStorageManager()
-		if _, _, err := smDeny.ProcessMounts([]string{"nfs://10.0.0.1/share;/data"}, orchestrator.JobDefinition{}); err == nil || !strings.Contains(err.Error(), "returned no") {
-			t.Fatalf("ProcessMounts(can-i no) = %v, want denial", err)
+	t.Run("ProcessMounts propagates NFS SSAR denial and resolveNamespace errors", func(t *testing.T) {
+		orcDeny := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orcDeny.client.KubeClient = &k8stest.MockKubeClient{
+			Namespace: "default",
+			CheckAccessFunc: func(context.Context, string, string, string, string) (bool, error) {
+				return false, nil
+			},
+		}
+		smDeny := orcDeny.newStorageManager()
+		if _, _, err := smDeny.ProcessMounts([]string{"nfs://10.0.0.1/share;/data"}, orchestrator.JobDefinition{}); err == nil || !strings.Contains(err.Error(), "SelfSubjectAccessReview denied") {
+			t.Fatalf("ProcessMounts(SSAR denied) = %v, want denial", err)
 		}
 
-		mockNSErr := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-			k8stest.NFSCanICmd: {{ExitCode: 0, Stdout: "yes\n"}},
-		})
-		orcNSErr := newTestGKEOrchestrator(mockNSErr)
+		orcNSErr := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
 		orcNSErr.client.Namespace = ""
 		orcNSErr.client.KubeClient = &k8stest.MockKubeClient{ExplicitEmpty: true, Err: fmt.Errorf("broken kubeconfig")}
 		smNSErr := orcNSErr.newStorageManager()
@@ -3588,14 +3596,17 @@ func TestProcessMounts_NFSRBACAndValidation(t *testing.T) {
 	})
 
 	t.Run("skips RBAC check on dry-run", func(t *testing.T) {
-		mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{})
-		sm := (newTestGKEOrchestrator(mockExec)).newStorageManager()
+		mockExec := k8stest.NewMockExecutor(nil)
+		orc := newTestGKEOrchestrator(mockExec)
+		kc := &k8stest.MockKubeClient{Namespace: "default"}
+		orc.client.KubeClient = kc
+		sm := orc.newStorageManager()
 		_, manifests, err := sm.ProcessMounts(
 			[]string{"nfs://nfs.corp.local/datasets;/data"},
 			orchestrator.JobDefinition{DryRunManifest: "out.yaml"},
 		)
-		if err != nil || len(manifests) != 1 || len(mockExec.Calls) != 0 {
-			t.Fatalf("dry-run got err=%v manifests=%d calls=%v", err, len(manifests), mockExec.Calls)
+		if err != nil || len(manifests) != 1 || len(mockExec.Calls) != 0 || len(kc.AccessChecks) != 0 {
+			t.Fatalf("dry-run got err=%v manifests=%d calls=%v checks=%v", err, len(manifests), mockExec.Calls, kc.AccessChecks)
 		}
 	})
 }
@@ -3627,9 +3638,7 @@ func TestValidateClusterMounts_SingleNodeCacheAndProvisioners(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-				k8stest.NFSCanICmd: {{ExitCode: 0, Stdout: "yes\n"}},
-			})
+			mockExec := k8stest.NewMockExecutor(nil)
 			kc := pvcKubeClientFromJSON(t, "default", "train-pvc", tc.pvcJSON)
 			orc := newTestGKEOrchestrator(mockExec)
 			orc.client.KubeClient = kc
@@ -3644,8 +3653,8 @@ func TestValidateClusterMounts_SingleNodeCacheAndProvisioners(t *testing.T) {
 			}
 			sm2 := orc.newStorageManager()
 			infos, _, err := sm2.ProcessMounts(job.RawMounts, job)
-			if err != nil || !infos[0].NeedsGCSFuseSidecar || len(mockExec.Calls) != 1 || kc.GetCounts["persistentvolumeclaims"] != 1 || kc.GetCounts["persistentvolumes"] != 1 {
-				t.Fatalf("ProcessMounts() got err=%v sidecar=%v execCalls=%v kcCounts=%v", err, infos[0].NeedsGCSFuseSidecar, mockExec.Calls, kc.GetCounts)
+			if err != nil || !infos[0].NeedsGCSFuseSidecar || len(mockExec.Calls) != 0 || len(kc.AccessChecks) != 1 || kc.GetCounts["persistentvolumeclaims"] != 1 || kc.GetCounts["persistentvolumes"] != 1 {
+				t.Fatalf("ProcessMounts() got err=%v sidecar=%v execCalls=%v accessChecks=%v kcCounts=%v", err, infos[0].NeedsGCSFuseSidecar, mockExec.Calls, kc.AccessChecks, kc.GetCounts)
 			}
 		})
 	}
@@ -3800,10 +3809,10 @@ func TestValidateClusterMounts_TypeK8sRejectsCloudURIsWithProjectID(t *testing.T
 	}
 
 	// Positive allow-path: nfs:// on a TypeK8s orchestrator proceeds to cluster RBAC preflight.
-	nfsExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-		k8stest.NFSCanICmd: {{ExitCode: 0, Stdout: "yes\n"}},
-	})
+	nfsExec := k8stest.NewMockExecutor(nil)
 	orc := newTestGKEOrchestrator(nfsExec)
+	kc := &k8stest.MockKubeClient{Namespace: "default"}
+	orc.client.KubeClient = kc
 	setTestMode(orc, orchestrator.TypeK8s)
 	orc.projectID = "ar-build-proj"
 	sm := orc.newStorageManager()
@@ -3813,8 +3822,8 @@ func TestValidateClusterMounts_TypeK8sRejectsCloudURIsWithProjectID(t *testing.T
 	}); err != nil {
 		t.Fatalf("ValidateClusterMounts(nfs://) on TypeK8s unexpected error: %v", err)
 	}
-	if len(nfsExec.Calls) != 1 {
-		t.Errorf("ValidateClusterMounts(nfs://) on TypeK8s calls = %v, want 1 auth can-i check", nfsExec.Calls)
+	if len(kc.AccessChecks) != 1 || len(nfsExec.Calls) != 0 {
+		t.Errorf("ValidateClusterMounts(nfs://) on TypeK8s checks=%v calls=%v, want 1 SSAR check and 0 kubectl calls", kc.AccessChecks, nfsExec.Calls)
 	}
 }
 

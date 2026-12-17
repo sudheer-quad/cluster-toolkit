@@ -44,7 +44,6 @@ func defaultMockResponses(clusterName, location, project string) map[string][]sh
 		"kubectl get configmap":                                           {{ExitCode: 0, Stdout: "configmap-data"}},
 		"kubectl get nodes -o wide":                                       {{ExitCode: 0, Stdout: "nodes-list"}},
 		"kubectl get nodes -o json":                                       {{ExitCode: 0, Stdout: `{"items": [{"metadata":{"name":"node-1","labels":{"cloud.google.com/gke-nodepool":"pool-1"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`}},
-		"kubectl get --raw /apis/kueue.x-k8s.io":                          {{ExitCode: 0, Stdout: "{}"}},
 		"kubectl describe ClusterQueue":                                   {{ExitCode: 0, Stdout: "clusterqueue-details"}},
 		"kubectl describe LocalQueue":                                     {{ExitCode: 0, Stdout: "localqueue-details"}},
 		"kubectl describe ResourceFlavor":                                 {{ExitCode: 0, Stdout: "resourceflavor-details"}},
@@ -79,6 +78,10 @@ func TestInspectCluster_Success(t *testing.T) {
 	orc.client.KubeClient = &k8stest.MockKubeClient{
 		Namespace: "custom-namespace",
 		Workloads: []string{"jobset-test-workload-abcde"},
+		APIGroups: map[string]bool{
+			"kueue.x-k8s.io":  true,
+			"jobset.x-k8s.io": true,
+		},
 	}
 
 	opts := orchestrator.InspectOptions{
@@ -553,7 +556,14 @@ func TestInspectCluster_ReportStartsWithSPSSummary(t *testing.T) {
 		Stdout: spsJobSetJSON(spsRMContainer, "worker", spsWorkerContainer, spsRunningStatus)}}
 	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(responses))
 	orc.projectID = "p"
-	orc.client.KubeClient = &k8stest.MockKubeClient{Namespace: "default", Workloads: []string{"jobset-sps-v6e-abcde"}}
+	orc.client.KubeClient = &k8stest.MockKubeClient{
+		Namespace: "default",
+		Workloads: []string{"jobset-sps-v6e-abcde"},
+		APIGroups: map[string]bool{
+			"kueue.x-k8s.io":  true,
+			"jobset.x-k8s.io": true,
+		},
+	}
 	reportPath := filepath.Join(t.TempDir(), "report.log")
 	if err := orc.InspectCluster(orchestrator.InspectOptions{ProjectID: "p", ClusterName: "c", ClusterLocation: "us-central1-a",
 		WorkloadName: "sps-v6e", OutputPath: reportPath}); err != nil {
@@ -577,7 +587,6 @@ func TestInspectCluster_KueueLessK8s(t *testing.T) {
 		{"metadata":{"name":"ctrl-0","labels":{"node.kubernetes.io/instance-type":"n2-standard-8"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
 	]}`
 	responses := map[string][]shell.CommandResult{
-		"kubectl get --raw /apis/kueue.x-k8s.io":                {{ExitCode: 1, Stderr: `Error from server (NotFound): the server could not find the requested resource`}},
 		"kubectl get nodes -o wide":                             {{ExitCode: 0, Stdout: "tpu-0 Ready\ntpu-1 Ready\nctrl-0 Ready"}},
 		"kubectl get nodes -o json":                             {{ExitCode: 0, Stdout: k8sNodesJSON}},
 		"kubectl describe Deployment jobset-controller-manager": {{ExitCode: 0, Stdout: "jobset-dep"}},
@@ -600,7 +609,10 @@ func TestInspectCluster_KueueLessK8s(t *testing.T) {
 			},
 		}, nil
 	}
-	orc.client.KubeClient = &k8stest.MockKubeClient{Namespace: "ml-team"}
+	orc.client.KubeClient = &k8stest.MockKubeClient{
+		Namespace: "ml-team",
+		APIGroups: map[string]bool{"jobset.x-k8s.io": true},
+	}
 
 	logFilePath := filepath.Join(t.TempDir(), "k8s-inspect.log")
 	err := orc.InspectCluster(orchestrator.InspectOptions{
@@ -694,22 +706,21 @@ func assertK8sInspectOutput(t *testing.T, content string) {
 func TestInspectCluster_JobSetNotFoundSkipsSPSJobSetProbe(t *testing.T) {
 	outFile := filepath.Join(t.TempDir(), "inspect.log")
 	mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
-		"kubectl version --client":                {{ExitCode: 0, Stdout: "v1.32"}},
-		"kubectl config current-context":          {{ExitCode: 0, Stdout: k8stest.TestContext}},
-		"kubectl get --raw=/readyz":               {{ExitCode: 0, Stdout: "ok"}},
-		"kubectl get --raw /apis/jobset.x-k8s.io": {{ExitCode: 1, Stderr: "Error from server (NotFound): not found"}},
-		"kubectl get --raw /apis/kueue.x-k8s.io":  {{ExitCode: 1, Stderr: "Error from server (NotFound): not found"}},
-		"kubectl get nodes -o wide":               {{ExitCode: 0, Stdout: "node-1"}},
-		"kubectl describe nodes":                  {{ExitCode: 0, Stdout: "node-desc"}},
-		"kubectl get jobs":                        {{ExitCode: 0, Stdout: "jobs-list"}},
-		"kubectl get job my-job -n default":       {{ExitCode: 0, Stdout: `{"metadata":{"name":"my-job","labels":{"gcluster.google.com/workload":"my-job"}},"status":{"active":1}}`}},
-		"kubectl describe job my-job -n default":  {{ExitCode: 0, Stdout: "job-desc"}},
-		"kubectl describe service my-job":         {{ExitCode: 0, Stdout: "svc-desc"}},
-		"kubectl get pods":                        {{ExitCode: 0, Stdout: "pods-list"}},
-		"kubectl describe pods":                   {{ExitCode: 0, Stdout: "pods-desc"}},
+		"kubectl version --client":               {{ExitCode: 0, Stdout: "v1.32"}},
+		"kubectl config current-context":         {{ExitCode: 0, Stdout: k8stest.TestContext}},
+		"kubectl get --raw=/readyz":              {{ExitCode: 0, Stdout: "ok"}},
+		"kubectl get nodes -o wide":              {{ExitCode: 0, Stdout: "node-1"}},
+		"kubectl describe nodes":                 {{ExitCode: 0, Stdout: "node-desc"}},
+		"kubectl get jobs":                       {{ExitCode: 0, Stdout: "jobs-list"}},
+		"kubectl get job my-job -n default":      {{ExitCode: 0, Stdout: `{"metadata":{"name":"my-job","labels":{"gcluster.google.com/workload":"my-job"}},"status":{"active":1}}`}},
+		"kubectl describe job my-job -n default": {{ExitCode: 0, Stdout: "job-desc"}},
+		"kubectl describe service my-job":        {{ExitCode: 0, Stdout: "svc-desc"}},
+		"kubectl get pods":                       {{ExitCode: 0, Stdout: "pods-list"}},
+		"kubectl describe pods":                  {{ExitCode: 0, Stdout: "pods-desc"}},
 	})
 	orc := newTestGKEOrchestrator(mockExec)
 	setTestMode(orc, orchestrator.TypeK8s)
+	orc.client.KubeClient = &k8stest.MockKubeClient{Namespace: "default"}
 	orc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://10.0.0.1:6443", nil, nil, k8stest.TestContext))
 	if err := orc.InspectCluster(orchestrator.InspectOptions{ClusterName: k8stest.TestContext, WorkloadName: "my-job", GKENamespace: "default", OutputPath: outFile}); err != nil {
 		t.Fatalf("InspectCluster(JobSet NotFound) err = %v", err)
@@ -726,10 +737,7 @@ func TestInspectCluster_TPUSliceSectionAndGKEShortCircuit(t *testing.T) {
 	mockExec := k8stest.NewMockExecutor(map[string][]shell.CommandResult{
 		"kubectl version --client":                                               {{ExitCode: 0, Stdout: "v1.32"}},
 		"kubectl config current-context":                                         {{ExitCode: 0, Stdout: k8stest.TestContext}},
-		"kubectl get --raw /apis/" + k8s.TPUSliceAPIGroupVersion:                 {{ExitCode: 0, Stdout: "{}"}},
 		"kubectl get " + k8s.TPUSliceResource + " -o wide":                       {{ExitCode: 0, Stdout: "NAME\nslice-1\n"}},
-		"kubectl get --raw /apis/kueue.x-k8s.io":                                 {{ExitCode: 1, Stderr: "NotFound"}},
-		"kubectl get --raw /apis/jobset.x-k8s.io":                                {{ExitCode: 0, Stdout: "{}"}},
 		"kubectl get nodes -o wide":                                              {{ExitCode: 0, Stdout: "node-1"}},
 		"kubectl describe nodes":                                                 {{ExitCode: 0, Stdout: "node-desc"}},
 		"kubectl describe Deployment jobset-controller-manager -n jobset-system": {{ExitCode: 0, Stdout: "js-dep"}},
@@ -739,6 +747,13 @@ func TestInspectCluster_TPUSliceSectionAndGKEShortCircuit(t *testing.T) {
 	})
 	orc := newTestGKEOrchestrator(mockExec)
 	setTestMode(orc, orchestrator.TypeK8s)
+	orc.client.KubeClient = &k8stest.MockKubeClient{
+		Namespace: "default",
+		APIGroups: map[string]bool{
+			k8s.TPUSliceAPIGroupVersion: true,
+			"jobset.x-k8s.io":           true,
+		},
+	}
 	orc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://10.0.0.1:6443", nil, nil, k8stest.TestContext))
 	if err := orc.InspectCluster(orchestrator.InspectOptions{ClusterName: k8stest.TestContext, OutputPath: outFile}); err != nil {
 		t.Fatalf("InspectCluster() err = %v", err)

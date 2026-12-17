@@ -682,9 +682,6 @@ func TestCheckAndInstallKueue_VersionNormalization(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	mock := &mockExecutor{
 		executeCommandFunc: func(name string, args ...string) shell.CommandResult {
-			if strings.Contains(name+" "+strings.Join(args, " "), "auth can-i") {
-				return shell.CommandResult{ExitCode: 0, Stdout: "yes"}
-			}
 			return shell.CommandResult{ExitCode: 0}
 		},
 	}
@@ -773,17 +770,15 @@ func TestCheckClusterQueueCoverage_Forbidden(t *testing.T) {
 }
 
 func TestCheckKueueInstallPermissions_MissingPermission(t *testing.T) {
-	mock := &mockExecutor{
-		executeCommandFunc: func(name string, args ...string) shell.CommandResult {
-			fullCmd := name + " " + strings.Join(args, " ")
-			if strings.Contains(fullCmd, "auth can-i create namespaces") || strings.Contains(fullCmd, "auth can-i create clusterroles") {
-				return shell.CommandResult{ExitCode: 1, Stdout: "no"}
-			}
-			return shell.CommandResult{ExitCode: 0, Stdout: "yes"}
-		},
-	}
 	orc := newTestClient(func(o *Client) {
-		o.Executor = mock
+		o.KubeClient = &k8stest.MockKubeClient{
+			CheckAccessFunc: func(_ context.Context, verb, group, resource, namespace string) (bool, error) {
+				if verb == "create" && ((group == "" && resource == "namespaces") || (group == "rbac.authorization.k8s.io" && resource == "clusterroles")) {
+					return false, nil
+				}
+				return true, nil
+			},
+		}
 	})
 
 	err := orc.checkKueuePermissions("re-install", "v0.15.2")
@@ -1344,10 +1339,10 @@ func assertAirGapFastFailBeforeRBAC(t *testing.T) {
 		return true
 	}
 
-	canICalled := false
+	airGapKC := &k8stest.MockKubeClient{}
 	airGapOrc := newTestClient(func(o *Client) {
 		o.KubeContext = "gke-ctx"
-		o.KubeClient = &k8stest.MockKubeClient{}
+		o.KubeClient = airGapKC
 		o.HTTPClient = &mockHTTPClient{
 			getFunc: func(string) (*http.Response, error) {
 				t.Errorf("unexpected outbound HTTP call while %s=true", shell.AirGappedEnvVar)
@@ -1356,11 +1351,7 @@ func assertAirGapFastFailBeforeRBAC(t *testing.T) {
 		}
 		o.Executor = &mockExecutor{
 			executeCommandFunc: func(name string, args ...string) shell.CommandResult {
-				full := name + " " + strings.Join(args, " ")
-				if strings.Contains(full, "auth can-i") {
-					canICalled = true
-				}
-				return shell.CommandResult{ExitCode: 0, Stdout: "yes"}
+				return shell.CommandResult{ExitCode: 0}
 			},
 		}
 	})
@@ -1370,8 +1361,8 @@ func assertAirGapFastFailBeforeRBAC(t *testing.T) {
 	if err := airGapOrc.InstallKueue("v0.15.2"); err == nil || !strings.Contains(err.Error(), shell.AirGappedEnvVar) {
 		t.Fatalf("installKueueOnFreshCluster(air-gapped) = %v, want %s error", err, shell.AirGappedEnvVar)
 	}
-	if canICalled || promptCalled {
-		t.Fatalf("air-gapped installation ran can-i=%v prompt=%v, want both false", canICalled, promptCalled)
+	if len(airGapKC.AccessChecks) != 0 || promptCalled {
+		t.Fatalf("air-gapped installation ran accessChecks=%v prompt=%v, want none and false", airGapKC.AccessChecks, promptCalled)
 	}
 }
 
