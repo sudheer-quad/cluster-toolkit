@@ -401,19 +401,16 @@ def parse_workload_create(
   parser.add_argument("--mount-options", type=str)
   parser.add_argument("--storage-options", type=str)
   parser.add_argument("--env", action="append", default=[])
-  parser.add_argument("--env-file", type=str)
+  parser.add_argument("--env-file", action="append", default=[])
   parser.add_argument("--storage", action="append", default=[])
   parser.add_argument("--pathways-proxy-env", action="append", default=[])
+  parser.add_argument("--pathways-proxy-env-file", action="append", default=[])
   parser.add_argument("--pathways-server-env", action="append", default=[])
+  parser.add_argument("--pathways-server-env-file", action="append", default=[])
   parser.add_argument("--pathways-worker-env", action="append", default=[])
+  parser.add_argument("--pathways-worker-env-file", action="append", default=[])
 
   parsed, rest = parser.parse_known_args(unknown)
-
-  if parsed.env_file:
-    warnings.append(
-        "`--env-file` is not directly supported by `gcluster job submit`. Expand"
-        " the file's contents into repeated `--env KEY=VALUE` flags instead."
-    )
 
   device_type = parsed.tpu_type or parsed.device_type
   m_type, top = (None, None)
@@ -671,6 +668,8 @@ def parse_workload_create(
 
   mount_options = parsed.mount_options or parsed.storage_options
 
+  for env_file in parsed.env_file:
+    cmd.extend(["--env-file", env_file])
   for env_val in parsed.env:
     cmd.extend(["--env", env_val])
   seen_dests: dict[str, int] = {}
@@ -716,20 +715,30 @@ def parse_workload_create(
       )
       cmd.extend(["--mount", mount_spec])
   if is_pathways:
+    for env_file in parsed.pathways_proxy_env_file:
+      cmd.extend(["--pathways-proxy-env-file", env_file])
     for env_val in parsed.pathways_proxy_env:
       cmd.extend(["--pathways-proxy-env", env_val])
+    for env_file in parsed.pathways_server_env_file:
+      cmd.extend(["--pathways-server-env-file", env_file])
     for env_val in parsed.pathways_server_env:
       cmd.extend(["--pathways-server-env", env_val])
+    for env_file in parsed.pathways_worker_env_file:
+      cmd.extend(["--pathways-worker-env-file", env_file])
     for env_val in parsed.pathways_worker_env:
       cmd.extend(["--pathways-worker-env", env_val])
   elif (
       parsed.pathways_proxy_env
+      or parsed.pathways_proxy_env_file
       or parsed.pathways_server_env
+      or parsed.pathways_server_env_file
       or parsed.pathways_worker_env
+      or parsed.pathways_worker_env_file
   ):
     warnings.append(
-        "Pathways environment variables (--pathways-*-env) were specified but"
-        " --pathways was not enabled; ignoring these flags."
+        "Pathways environment variables (--pathways-*-env /"
+        " --pathways-*-env-file) were specified but --pathways was not"
+        " enabled; ignoring these flags."
     )
 
   return cmd, warnings, rest

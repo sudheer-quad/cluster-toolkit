@@ -81,7 +81,7 @@ This reference provides a comprehensive mapping of commands, flags, and options 
 | `--storage <spec>` | `--mount "<src>;<dest>;ro"` | Workload storage mount placeholder. Defaults to safe read-only `;ro` (matching gcluster default); requires verifying PVC, mount point, and mode from XPK Storage CRD before submission. |
 | `--mount-options <opts>` | `--mount "...;options=<opts>"` | Supported exclusively for Cloud Storage buckets (`gs://`). |
 | `--env <k=v>` | `--env <k=v>` | Environment variables passed to workload container. |
-| `--env-file <path>` | *(Not supported)* | Not directly supported by `gcluster job submit`. Expand file contents into repeated `--env <k=v>` flags. |
+| `--env-file <path>` | `--env-file <path>` | Repeatable env file (`KEY=VALUE`, `#` comments, blank lines, or bare `KEY` inherited from exported shell env). Unlike XPK, can be combined with `--env` (inline overrides file), and malformed lines fail fast instead of being silently skipped. Do not store secrets in plain-text env files; use Kubernetes `Secret` + `secretKeyRef`. |
 | `--docker-image-pull-secret <secret>` | `--image-pull-secret <secret>` | Name of the secret used to pull images from private registries. |
 | `--cpu-affinity <rule>` | `--cpu-affinity <rule>` | CPU affinity rules (e.g., `numa`). |
 | `--gke-custom-templates-path <dir>` | `--gke-custom-templates-path <dir>` | Path to local directory containing custom GKE template overrides. |
@@ -109,8 +109,11 @@ This reference provides a comprehensive mapping of commands, flags, and options 
 | `--elastic-slices` | `--pathways-elastic-slices` | Enables elastic slice provisioning. |
 | `--max-slice-restarts <n>` | `--pathways-max-slice-restarts <n>` | Permitted restarts per slice before failure. |
 | `--pathways-proxy-env <k=v>` | `--pathways-proxy-env <k=v>` | Environment variables injected into proxy pod. |
+| `--pathways-proxy-env-file <path>` | `--pathways-proxy-env-file <path>` | Repeatable env file for Pathways proxy container (same syntax and plaintext-secret caveat as `--env-file`; `--pathways-proxy-env` overrides matching keys). |
 | `--pathways-server-env <k=v>` | `--pathways-server-env <k=v>` | Environment variables injected into server pod. |
+| `--pathways-server-env-file <path>` | `--pathways-server-env-file <path>` | Repeatable env file for Pathways server container (same syntax and plaintext-secret caveat as `--env-file`; `--pathways-server-env` overrides matching keys). Rejected with `--pathways-run-sps-workload`. |
 | `--pathways-worker-env <k=v>` | `--pathways-worker-env <k=v>` | Environment variables injected into worker pods. |
+| `--pathways-worker-env-file <path>` | `--pathways-worker-env-file <path>` | Repeatable env file for Pathways worker pods (same syntax and plaintext-secret caveat as `--env-file`; `--pathways-worker-env` overrides matching keys). Rejected with `--pathways-run-sps-workload`. |
 
 ---
 

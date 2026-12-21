@@ -1413,16 +1413,45 @@ class ParseXpkToGclusterTest(unittest.TestCase):
     self.assertIn("--image-pull-secret my-secret", out_native)
     self.assertNotIn("Unmapped", out_native)
 
-  def test_env_file_warning(self):
+  def test_env_file_translation(self):
     cmd = (
         "xpk workload create --workload w1 --cluster c1 --docker-image img:v1"
         " --command 'echo 1' --device-type h100-mega-80gb-8 --num-nodes 1"
-        " --env-file /tmp/env.txt"
+        " --env-file /tmp/base.env --env-file /tmp/override.env"
+        " --env EPOCHS=99"
     )
     out = parse_xpk_to_gcluster.parse_xpk_command(cmd)
-    self.assertIn("`--env-file` is not directly supported by `gcluster job submit`", out)
-    self.assertIn("Expand the file's contents into repeated `--env KEY=VALUE` flags", out)
-    self.assertNotIn("--env-file", out.splitlines()[-1])
+    self.assertNotIn("not directly supported", out)
+    self.assertNotIn("Unmapped", out)
+    self.assertIn(
+        "--env-file /tmp/base.env --env-file /tmp/override.env --env EPOCHS=99",
+        out.splitlines()[-1],
+    )
+
+  def test_pathways_env_file_passthrough(self):
+    cmd_pw = (
+        "xpk workload create-pathways --workload pw1 --cluster c1"
+        " --docker-image img:v1 --command 'echo 1' --tpu-type v6e-8"
+        " --pathways-gcs-location gs://bucket/pw"
+        " --pathways-proxy-env-file /tmp/proxy.env"
+        " --pathways-server-env-file /tmp/server.env"
+        " --pathways-worker-env-file /tmp/worker.env"
+    )
+    out_pw = parse_xpk_to_gcluster.parse_xpk_command(cmd_pw)
+    self.assertNotIn("Unmapped", out_pw)
+    last_line = out_pw.splitlines()[-1]
+    self.assertIn("--pathways-proxy-env-file /tmp/proxy.env", last_line)
+    self.assertIn("--pathways-server-env-file /tmp/server.env", last_line)
+    self.assertIn("--pathways-worker-env-file /tmp/worker.env", last_line)
+
+    cmd_non_pw = (
+        "xpk workload create --workload w2 --cluster c1 --docker-image img:v1"
+        " --command 'echo 2' --device-type h100-mega-80gb-8 --num-nodes 1"
+        " --pathways-worker-env-file /tmp/worker.env"
+    )
+    out_non_pw = parse_xpk_to_gcluster.parse_xpk_command(cmd_non_pw)
+    self.assertIn("--pathways was not enabled; ignoring these flags", out_non_pw)
+    self.assertNotIn("--pathways-worker-env-file", out_non_pw.splitlines()[-1])
 
   def test_tpu7x_dynamic_slicing_vars_emission(self):
     cmd_sub = (
