@@ -50,8 +50,6 @@ const (
 	ResourceGoogleTPU = "google.com/tpu"
 	// KueueAPIGroup is the Kubernetes API group for Kueue resources.
 	KueueAPIGroup = "kueue.x-k8s.io"
-	// GCSPrefix is the URI scheme prefix for Google Cloud Storage buckets and objects.
-	GCSPrefix = "gs://"
 	// JobSetNameLabel is the pod/job label identifying the owning JobSet name.
 	JobSetNameLabel = "jobset.sigs.k8s.io/jobset-name"
 	// JobSetReplicatedJobLabel is the pod/job label identifying the owning JobSet ReplicatedJob name.
@@ -754,6 +752,12 @@ var CSIDriverGVR = schema.GroupVersionResource{
 	Resource: "csidrivers",
 }
 
+var ssarGVR = schema.GroupVersionResource{
+	Group:    "authorization.k8s.io",
+	Version:  "v1",
+	Resource: "selfsubjectaccessreviews",
+}
+
 func KueueGVR(version, resource string) schema.GroupVersionResource {
 	return schema.GroupVersionResource{
 		Group:    KueueAPIGroup,
@@ -783,6 +787,10 @@ type KubeClient interface {
 	ApplyResource(gvr schema.GroupVersionResource, namespace string, obj *unstructured.Unstructured) error
 	// ResolveGVR resolves an unknown GroupVersionKind to its GroupVersionResource and scope via single-GV discovery.
 	ResolveGVR(gvk schema.GroupVersionKind) (schema.GroupVersionResource, bool, error)
+	// HasAPIGroupVersion probes /apis/<groupVersion> to report whether the API server serves that group/version.
+	HasAPIGroupVersion(ctx context.Context, groupVersion string) (bool, error)
+	// CheckAccess runs a SelfSubjectAccessReview for (verb, group, resource) in namespace ("" = cluster-wide).
+	CheckAccess(ctx context.Context, verb, group, resource, namespace string) (bool, error)
 }
 
 // DefaultKubeClient implements KubeClient using the actual dynamic client.
@@ -908,16 +916,17 @@ type StorageManager struct {
 	Now func() time.Time
 }
 
-// CloudMounts serves the cloud storage mounts (filestore:// and gs:// with a storage profile) of one
-// StorageManager.
+// CloudMounts serves the cloud storage mounts of one StorageManager.
 type CloudMounts interface {
+	// CloudMountSchemes returns the URI scheme prefixes served by this cloud backend (for example, "gs://", "filestore://").
+	CloudMountSchemes() []string
 	// CloudMountResources builds the volume and gateway PV/PVC manifest for a cloud mount.
 	CloudMountResources(sm *StorageManager, pm ParsedMount, idx int, job orchestrator.JobDefinition, state *MountBuildState) (MountInfo, string, error)
 	// PVCNeedsGCSFuseSidecar reports whether an existing PVC is backed by the Cloud Storage FUSE CSI driver, so the
 	// pod needs the sidecar.
 	PVCNeedsGCSFuseSidecar(sm *StorageManager, pvcName, ns string) bool
-	// ValidateCloudMounts checks that the cluster and project can serve gs:// or filestore:// mounts.
-	ValidateCloudMounts(sm *StorageManager, projectID, firstGCSMount, firstFilestoreMount string) error
+	// ValidateCloudMounts checks that the cluster and project can serve the matched cloud mount sources.
+	ValidateCloudMounts(sm *StorageManager, projectID string, cloudMounts []string) error
 	// StorageProfilePreflight checks that profile= mounts can be satisfied by the cluster and bucket.
 	StorageProfilePreflight(sm *StorageManager, rawMounts []string, projectID, clusterLocation string, dryRun bool) error
 }
@@ -954,9 +963,12 @@ type mountSegments struct {
 	ProfileSet bool
 }
 
-// MountBuildState maps generated PV/PVC keys -> Pod volume name to de-duplicate volumes within a job.
+// MountBuildState maps generated PV/PVC keys -> Pod volume name to de-duplicate volumes within a job,
+// tracks gatewayTargets (pvName -> export target) for same-job collision detection, and caches GCSFuse
+// sidecar inspection results per PVC.
 type MountBuildState struct {
 	gatewayVolumeNames map[string]string
+	gatewayTargets     map[string]string
 	pvcNeedsSidecar    map[string]bool
 }
 
@@ -1024,7 +1036,7 @@ type existingGatewayPV struct {
 	} `yaml:"status"`
 }
 
-// permissionCheck is one `kubectl auth can-i <verb> <resource>` query.
+// permissionCheck is one cluster-scoped RBAC SelfSubjectAccessReview query.
 type permissionCheck struct {
 	verb     string
 	resource string
