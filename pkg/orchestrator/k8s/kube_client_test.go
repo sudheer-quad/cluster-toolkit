@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1786,6 +1787,304 @@ func TestDefaultKubeClient_CheckAccess_Errors(t *testing.T) {
 		}
 		if allowed, err := (&DefaultKubeClient{}).CheckAccess(context.Background(), "create", "", "namespaces", ""); !errors.Is(err, errDynClientUninitialized) || allowed {
 			t.Errorf("CheckAccess(nil dynClient) = (%v, %v), want errDynClientUninitialized", allowed, err)
+		}
+	})
+}
+
+func TestDefaultKubeClient_ListNodeMetadata_UsesRESTClient(t *testing.T) {
+	t.Parallel()
+	const wantSelector = "cloud.google.com/gke-tpu-accelerator=tpu7x"
+	var gotPath, gotSelector, gotAccept string
+	var gotAcceptCount int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotSelector = r.URL.Query().Get("labelSelector")
+		gotAccept = r.Header.Get("Accept")
+		gotAcceptCount = len(r.Header.Values("Accept"))
+		w.Header().Set("Content-Type", partialObjectMetadataListAccept)
+		_, _ = w.Write([]byte(`{
+			"apiVersion": "meta.k8s.io/v1",
+			"kind": "PartialObjectMetadataList",
+			"items": [
+				{"metadata": {"name": "tpu-node-0", "labels": {"cloud.google.com/gke-tpu-topology": "2x2x1"}}},
+				{"metadata": {"name": "tpu-node-1", "labels": {"cloud.google.com/gke-tpu-topology": "4x4x4"}}}
+			]
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	rc, err := newUnversionedRESTClient(&rest.Config{Host: srv.URL}, srv.Client())
+	if err != nil {
+		t.Fatalf("newUnversionedRESTClient() err = %v", err)
+	}
+	// dynClient is intentionally nil to prove ListNodeMetadata uses discClient's *rest.RESTClient.
+	kc := &DefaultKubeClient{discClient: &restGVRDiscoverer{restClient: rc}}
+
+	items, err := kc.ListNodeMetadata(context.Background(), wantSelector)
+	if err != nil {
+		t.Fatalf("ListNodeMetadata() err = %v", err)
+	}
+	if gotPath != "/api/v1/nodes" || gotSelector != wantSelector {
+		t.Errorf("request = (%q, labelSelector=%q), want (/api/v1/nodes, %q)", gotPath, gotSelector, wantSelector)
+	}
+	if gotAccept != partialObjectMetadataListAccept || gotAcceptCount != 1 {
+		t.Errorf("Accept header = (%q, count=%d), want (%q, 1)", gotAccept, gotAcceptCount, partialObjectMetadataListAccept)
+	}
+	if len(items) != 2 || items[0].Name != "tpu-node-0" || items[0].Labels["cloud.google.com/gke-tpu-topology"] != "2x2x1" || items[1].Labels["cloud.google.com/gke-tpu-topology"] != "4x4x4" {
+		t.Fatalf("ListNodeMetadata() items = %+v, want 2 decoded metadata nodes", items)
+	}
+}
+
+func TestDefaultKubeClient_ListNodeMetadata_NilDiscClientFallback(t *testing.T) {
+	t.Parallel()
+	const wantSelector = "cloud.google.com/gke-tpu-accelerator=tpu-v6e-slice"
+	var gotPath, gotSelector string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotSelector = r.URL.Query().Get("labelSelector")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"apiVersion": "v1",
+			"kind": "NodeList",
+			"items": [{
+				"apiVersion": "v1",
+				"kind": "Node",
+				"metadata": {
+					"name": "fallback-node-0",
+					"labels": {"cloud.google.com/gke-tpu-topology": "2x4"},
+					"annotations": {"example.com/key": "val"}
+				}
+			}]
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: srv.URL}, srv.Client())
+	if err != nil {
+		t.Fatalf("dynamic.NewForConfigAndClient() err = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		kc   *DefaultKubeClient
+	}{
+		{name: "nil discClient", kc: &DefaultKubeClient{dynClient: dyn}},
+		{name: "nil restClient inside discClient", kc: &DefaultKubeClient{dynClient: dyn, discClient: &restGVRDiscoverer{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPath, gotSelector = "", ""
+			items, err := tc.kc.ListNodeMetadata(context.Background(), wantSelector)
+			if err != nil {
+				t.Fatalf("ListNodeMetadata() err = %v", err)
+			}
+			if gotPath != "/api/v1/nodes" || gotSelector != wantSelector {
+				t.Errorf("fallback request = (%q, %q), want (/api/v1/nodes, %q)", gotPath, gotSelector, wantSelector)
+			}
+			if len(items) != 1 || items[0].Name != "fallback-node-0" || items[0].Labels["cloud.google.com/gke-tpu-topology"] != "2x4" || items[0].Annotations["example.com/key"] != "val" {
+				t.Fatalf("fallback items = %+v, want fallback-node-0 with labels and annotations", items)
+			}
+		})
+	}
+
+	if _, err := (&DefaultKubeClient{}).ListNodeMetadata(context.Background(), ""); !errors.Is(err, errDynClientUninitialized) {
+		t.Errorf("ListNodeMetadata(nil discClient & dynClient) err = %v, want errDynClientUninitialized", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (&DefaultKubeClient{dynClient: dyn}).ListNodeMetadata(canceledCtx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListNodeMetadata(canceled ctx) err = %v, want context.Canceled", err)
+	}
+}
+
+func TestDefaultKubeClient_ListNodeMetadata_ContextAndErrors(t *testing.T) {
+	t.Parallel()
+	newClient := func(fn k8stest.RoundTripFunc) *DefaultKubeClient {
+		rc, err := newUnversionedRESTClient(&rest.Config{Host: "https://example.invalid"}, &http.Client{Transport: fn})
+		if err != nil {
+			t.Fatalf("newUnversionedRESTClient() err = %v", err)
+		}
+		return &DefaultKubeClient{discClient: &restGVRDiscoverer{restClient: rc}}
+	}
+
+	t.Run("nil and unbounded context get list timeout and empty selector omitted", func(t *testing.T) {
+		var gotDeadline time.Time
+		var hasDeadline bool
+		var gotRawQuery string
+		kc := newClient(func(r *http.Request) (*http.Response, error) {
+			gotDeadline, hasDeadline = r.Context().Deadline()
+			gotRawQuery = r.URL.RawQuery
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[]}`)),
+			}, nil
+		})
+		for _, tc := range []struct {
+			name  string
+			ctxFn func() context.Context
+		}{
+			{name: "nil context", ctxFn: func() context.Context { return nil }},
+			{name: "unbounded context", ctxFn: context.Background},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hasDeadline = false
+				if _, err := kc.ListNodeMetadata(tc.ctxFn(), ""); err != nil {
+					t.Fatalf("ListNodeMetadata() err = %v", err)
+				}
+				if rem := time.Until(gotDeadline); !hasDeadline || rem <= 0 || rem > defaultKubeListTimeout+time.Second {
+					t.Errorf("deadline = (%v, ok=%v), want within (0, %v]", gotDeadline, hasDeadline, defaultKubeListTimeout)
+				}
+				if gotRawQuery != "" {
+					t.Errorf("rawQuery = %q, want empty when labelSelector is empty", gotRawQuery)
+				}
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		check  func(error) bool
+	}{
+		{
+			name:   "403 Forbidden",
+			status: http.StatusForbidden,
+			body:   `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`,
+			check:  func(err error) bool { return apierrors.IsForbidden(err) && IsForbiddenError(err) },
+		},
+		{
+			name:   "503 ServiceUnavailable",
+			status: http.StatusServiceUnavailable,
+			body:   `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"ServiceUnavailable","code":503}`,
+			check:  apierrors.IsServiceUnavailable,
+		},
+		{
+			name:   "malformed JSON",
+			status: http.StatusOK,
+			body:   `{not-json`,
+			check:  func(err error) bool { return strings.Contains(err.Error(), "decode Node PartialObjectMetadataList") },
+		},
+		{
+			name:   "unexpected object kind on 200",
+			status: http.StatusOK,
+			body:   `{"kind":"Status","apiVersion":"v1","status":"Success"}`,
+			check:  func(err error) bool { return strings.Contains(err.Error(), "unexpected response type") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := newClient(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}, nil
+			})
+			if _, err := kc.ListNodeMetadata(context.Background(), ""); err == nil || !tc.check(err) {
+				t.Errorf("ListNodeMetadata(%s) err = %v, want matching error", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDefaultKubeClient_ListNodeMetadata_TimeoutProxyAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("REST timeout returns DeadlineExceeded", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+		rc, err := newUnversionedRESTClient(&rest.Config{Host: srv.URL}, srv.Client())
+		if err != nil {
+			t.Fatalf("newUnversionedRESTClient() err = %v", err)
+		}
+		kc := &DefaultKubeClient{discClient: &restGVRDiscoverer{restClient: rc}}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := kc.ListNodeMetadata(ctx, ""); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("ListNodeMetadata(timeout) err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("non-RBAC HTML proxy 403 is not classified as K8s RBAC Forbidden", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<html><title>403 Forbidden</title><body>Access denied by proxy</body></html>"))
+		}))
+		t.Cleanup(srv.Close)
+		rc, err := newUnversionedRESTClient(&rest.Config{Host: srv.URL}, srv.Client())
+		if err != nil {
+			t.Fatalf("newUnversionedRESTClient() err = %v", err)
+		}
+		kc := &DefaultKubeClient{discClient: &restGVRDiscoverer{restClient: rc}}
+		if _, err := kc.ListNodeMetadata(context.Background(), ""); err == nil || IsForbiddenError(err) {
+			t.Errorf("ListNodeMetadata(HTML proxy 403) err = %v, want non-RBAC error (IsForbiddenError=false)", err)
+		}
+	})
+
+	t.Run("concurrent calls on shared DefaultKubeClient are race-free", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", partialObjectMetadataListAccept)
+			_, _ = w.Write([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"metadata":{"name":"n-0","labels":{"cloud.google.com/gke-tpu-topology":"2x2x1"}}}]}`))
+		}))
+		t.Cleanup(srv.Close)
+		rc, err := newUnversionedRESTClient(&rest.Config{Host: srv.URL}, srv.Client())
+		if err != nil {
+			t.Fatalf("newUnversionedRESTClient() err = %v", err)
+		}
+		kc := &DefaultKubeClient{discClient: &restGVRDiscoverer{restClient: rc}}
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				items, err := kc.ListNodeMetadata(context.Background(), "cloud.google.com/gke-tpu-accelerator=tpu7x")
+				if err != nil || len(items) != 1 || items[0].Name != "n-0" {
+					t.Errorf("concurrent ListNodeMetadata() = (%+v, %v), want 1 item n-0", items, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+func TestDefaultKubeClient_ListNodeMetadata_FallbackDeadlineAndErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil discClient fallback honors caller ctx deadline", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+		dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: srv.URL}, srv.Client())
+		if err != nil {
+			t.Fatalf("dynamic.NewForConfigAndClient() err = %v", err)
+		}
+		kc := &DefaultKubeClient{dynClient: dyn}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := kc.ListNodeMetadata(ctx, ""); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("fallback ListNodeMetadata(timeout) err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("nil discClient fallback propagates ListResources 503 error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"ServiceUnavailable","code":503}`))
+		}))
+		t.Cleanup(srv.Close)
+		dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: srv.URL}, srv.Client())
+		if err != nil {
+			t.Fatalf("dynamic.NewForConfigAndClient() err = %v", err)
+		}
+		kc := &DefaultKubeClient{dynClient: dyn}
+		if _, err := kc.ListNodeMetadata(context.Background(), ""); !apierrors.IsServiceUnavailable(err) {
+			t.Errorf("fallback ListNodeMetadata(503) err = %v, want ServiceUnavailable", err)
 		}
 	})
 }

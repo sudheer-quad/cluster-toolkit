@@ -21,6 +21,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"slices"
 	"strings"
 
@@ -107,14 +109,35 @@ func (g *GKEOrchestrator) checkDynamicSlicingPreconditions(requestedMachineName 
 	return g.hasSliceAdmissionCheck()
 }
 
-func (g *GKEOrchestrator) verifyStaticSlicingActive(machineType, topology string) (bool, error) {
+func supportsStaticSlicing(machineType string) bool {
 	if !hardware.IsTPU(machineType) {
-		return false, nil
+		return false
 	}
-
 	// Static sub-slicing (logical partitioning) is unsupported for 3D Torus TPUs (v4 and v5p)
 	// and for TPU 7x (tpu7x), which uses dynamic slicing via the GKE Slice Controller.
-	if hardware.Is3DTorusTPU(machineType) || strings.Contains(strings.ToLower(machineType), "tpu7x") {
+	return !hardware.Is3DTorusTPU(machineType) && !strings.Contains(strings.ToLower(machineType), "tpu7x")
+}
+
+func findContainingPhysicalTopology(topology string, physicalTopologies iter.Seq[string]) (string, bool, error) {
+	normRequested := strings.ToLower(strings.TrimSpace(topology))
+	for t := range physicalTopologies {
+		normPhysical := strings.ToLower(strings.TrimSpace(t))
+		if !hardware.TopologyRegex.MatchString(normPhysical) {
+			continue
+		}
+		fits, err := hardware.CheckTopologyContainment(normRequested, normPhysical)
+		if err != nil {
+			return "", false, err
+		}
+		if fits {
+			return normPhysical, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (g *GKEOrchestrator) verifyStaticSlicingActive(machineType, topology string) (bool, error) {
+	if !supportsStaticSlicing(machineType) {
 		return false, nil
 	}
 
@@ -122,7 +145,9 @@ func (g *GKEOrchestrator) verifyStaticSlicingActive(machineType, topology string
 		g.staticSlicingCache = make(map[string]bool)
 	}
 
-	cacheKey := fmt.Sprintf("%s-%s", machineType, topology)
+	normMachine := strings.ToLower(strings.TrimSpace(machineType))
+	normTopo := strings.ToLower(strings.TrimSpace(topology))
+	cacheKey := normMachine + "-" + normTopo
 	if val, ok := g.staticSlicingCache[cacheKey]; ok {
 		return val, nil
 	}
@@ -136,26 +161,29 @@ func (g *GKEOrchestrator) verifyStaticSlicingActive(machineType, topology string
 		return false, nil
 	}
 
-	accelLabel := k8s.GenerateGKENodeSelectorLabel(machineType)
-	discoveredTopologies, err := g.queryDiscoveredTopologies(accelLabel, machineType)
+	if physical, fits, err := findContainingPhysicalTopology(normTopo, slices.Values(g.nodePoolTopologiesForMachine(normMachine))); err != nil {
+		return false, err
+	} else if fits {
+		logging.Info("Static sub-slicing/TAS active: requested topology %s fits inside node pool physical topology %s.", normTopo, physical)
+		g.staticSlicingCache[cacheKey] = true
+		return true, nil
+	}
+
+	accelLabel := k8s.GenerateGKENodeSelectorLabel(normMachine)
+	discoveredTopologies, err := g.queryDiscoveredTopologies(accelLabel, normMachine)
 	if err != nil {
 		return false, fmt.Errorf("failed to discover topologies for static sub-slicing check: %w", err)
 	}
 
-	for t := range discoveredTopologies {
-		fits, err := hardware.CheckTopologyContainment(topology, t)
-		if err != nil {
-			return false, err
-		}
-		if fits {
-			logging.Info("Static sub-slicing/TAS active: requested topology %s fits inside discovered physical topology %s.", topology, t)
-			g.staticSlicingCache[cacheKey] = true
-			return true, nil
-		}
+	physical, fits, err := findContainingPhysicalTopology(normTopo, maps.Keys(discoveredTopologies))
+	if err != nil {
+		return false, err
 	}
-
-	g.staticSlicingCache[cacheKey] = false
-	return false, nil
+	if fits {
+		logging.Info("Static sub-slicing/TAS active: requested topology %s fits inside discovered physical topology %s.", normTopo, physical)
+	}
+	g.staticSlicingCache[cacheKey] = fits
+	return fits, nil
 }
 
 func (g *GKEOrchestrator) hasSliceControllerAddon() bool {

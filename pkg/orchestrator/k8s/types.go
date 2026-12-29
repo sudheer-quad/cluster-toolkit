@@ -779,6 +779,8 @@ type KubeClient interface {
 	GetCurrentNamespace(clusterName, location, projectID string) (string, error)
 	// An empty namespace means cluster-scoped.
 	ListResources(gvr schema.GroupVersionResource, namespace, labelSelector, fieldSelector string) ([]unstructured.Unstructured, error)
+	// ListNodeMetadata lists cluster Node PartialObjectMetadata matching labelSelector.
+	ListNodeMetadata(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error)
 	GetResource(gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error)
 	// A nil pre deletes unconditionally.
 	DeleteResource(gvr schema.GroupVersionResource, namespace, name string, pre *metav1.Preconditions) error

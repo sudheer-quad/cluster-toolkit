@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -406,4 +407,149 @@ func TestVerifyDynamicSlicingActive_RejectsTPU7x1tAndNormalizesCache(t *testing.
 	if _, ok := orc.dynamicSlicingCache["tpu7x-standard-4t:4x4x8_twisted:default:dyn-lq"]; !ok {
 		t.Errorf("expected normalized lowercase topology key in dynamicSlicingCache, got keys: %v", orc.dynamicSlicingCache)
 	}
+}
+
+func TestVerifyStaticSlicingActive_NodePoolFastPath(t *testing.T) {
+	t.Run("matching node pool skips queryDiscoveredTopologies", func(t *testing.T) {
+		kc := &k8stest.MockKubeClient{
+			Namespace:  "default",
+			ListCounts: map[string]int{},
+			Objects: map[string][]unstructured.Unstructured{
+				"topologies": {testTopologyObject("tpu-topology", "cloud.google.com/gke-tpu-slice-2x2-id")},
+			},
+			ListErrs: map[string]error{
+				"resourceflavors": errors.New("unexpected ResourceFlavor list on node-pool fast-path"),
+				"nodes":           errors.New("unexpected Node list on node-pool fast-path"),
+			},
+		}
+		orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orc.client.KubeClient = kc
+		orc.clusterDesc.NodePools = []gkeJobNodePool{{
+			Name:            "tpu-pool-4x4",
+			Config:          gkeNodePoolConfig{MachineType: "ct6e-standard-8t"},
+			PlacementPolicy: &gkePlacementPolicy{TpuTopology: " 4X4 "},
+		}}
+
+		got, err := orc.verifyStaticSlicingActive("ct6e-standard-8t", " 2X2 ")
+		if err != nil || !got {
+			t.Fatalf("verifyStaticSlicingActive() = (%v, %v), want (true, nil)", got, err)
+		}
+		if kc.ListCounts["resourceflavors"] != 0 || kc.ListCounts["nodes"] != 0 {
+			t.Errorf("expected node-pool fast-path to skip queryDiscoveredTopologies, got lists=%v", kc.ListCounts)
+		}
+	})
+
+	t.Run("unmatched node pool falls back to queryDiscoveredTopologies", func(t *testing.T) {
+		kc := &k8stest.MockKubeClient{
+			Namespace:  "default",
+			ListCounts: map[string]int{},
+			Objects: map[string][]unstructured.Unstructured{
+				"topologies":      {testTopologyObject("tpu-topology", "cloud.google.com/gke-tpu-slice-4x4-id")},
+				"resourceflavors": {testResourceFlavorObject("rf-8x8", "tpu-v6e-slice", "8x8")},
+			},
+		}
+		orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orc.client.KubeClient = kc
+		orc.clusterDesc.NodePools = []gkeJobNodePool{{
+			Name:            "tpu-pool-2x2",
+			Config:          gkeNodePoolConfig{MachineType: "ct6e-standard-8t"},
+			PlacementPolicy: &gkePlacementPolicy{TpuTopology: "2x2"},
+		}}
+
+		got, err := orc.verifyStaticSlicingActive("ct6e-standard-8t", "4x4")
+		if err != nil || !got {
+			t.Fatalf("verifyStaticSlicingActive(fallback) = (%v, %v), want (true, nil)", got, err)
+		}
+		if kc.ListCounts["resourceflavors"] != 1 {
+			t.Errorf("expected fallback to queryDiscoveredTopologies, got lists=%v", kc.ListCounts)
+		}
+	})
+
+	t.Run("invalid requested topology fails during node-pool check without K8s discovery", func(t *testing.T) {
+		kc := &k8stest.MockKubeClient{
+			Namespace:  "default",
+			ListCounts: map[string]int{},
+			Objects: map[string][]unstructured.Unstructured{
+				"topologies": {testTopologyObject("tpu-topology", "cloud.google.com/gke-tpu-slice-2x2-id")},
+			},
+			ListErrs: map[string]error{
+				"resourceflavors": errors.New("unexpected ResourceFlavor list"),
+				"nodes":           errors.New("unexpected Node list"),
+			},
+		}
+		orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orc.client.KubeClient = kc
+		orc.clusterDesc.NodePools = []gkeJobNodePool{{
+			Name:            "tpu-pool-4x4",
+			Config:          gkeNodePoolConfig{MachineType: "ct6e-standard-8t"},
+			PlacementPolicy: &gkePlacementPolicy{TpuTopology: "4x4"},
+		}}
+
+		if _, err := orc.verifyStaticSlicingActive("ct6e-standard-8t", "badx4"); err == nil {
+			t.Fatalf("verifyStaticSlicingActive(invalid topology) = nil, want error")
+		}
+		if kc.ListCounts["resourceflavors"] != 0 || kc.ListCounts["nodes"] != 0 {
+			t.Errorf("expected error without queryDiscoveredTopologies, got lists=%v", kc.ListCounts)
+		}
+	})
+}
+
+func TestVerifyStaticSlicingActive_NormalizedCacheAndErrors(t *testing.T) {
+	t.Run("whitespace and mixed-case share normalized staticSlicingCache key", func(t *testing.T) {
+		orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orc.client.KubeClient = &k8stest.MockKubeClient{
+			Namespace: "default",
+			Objects: map[string][]unstructured.Unstructured{
+				"topologies": {testTopologyObject("tpu-topology", "cloud.google.com/gke-tpu-slice-2x2-id")},
+			},
+		}
+		orc.clusterDesc.NodePools = []gkeJobNodePool{{
+			Name:            "tpu-pool-4x4",
+			Config:          gkeNodePoolConfig{MachineType: "ct6e-standard-8t"},
+			PlacementPolicy: &gkePlacementPolicy{TpuTopology: "4X4"},
+		}}
+
+		got1, err := orc.verifyStaticSlicingActive(" CT6E-STANDARD-8T ", " 2X2 ")
+		if err != nil || !got1 {
+			t.Fatalf("first verifyStaticSlicingActive() = (%v, %v), want (true, nil)", got1, err)
+		}
+		// Break KubeClient and clear pools to prove the normalized lookup hits staticSlicingCache.
+		orc.clusterDesc.NodePools = nil
+		orc.client.KubeClient = &k8stest.MockKubeClient{
+			ListErrs: map[string]error{"topologies": errors.New("unexpected K8s call")},
+		}
+		got2, err := orc.verifyStaticSlicingActive("ct6e-standard-8t", "2x2")
+		if err != nil || !got2 {
+			t.Fatalf("cached verifyStaticSlicingActive() = (%v, %v), want (true, nil)", got2, err)
+		}
+	})
+
+	t.Run("findContainingPhysicalTopology skips empty, twisted, and malformed entries before matching", func(t *testing.T) {
+		physical, fits, err := findContainingPhysicalTopology("2x2", slices.Values([]string{"", "   ", "4x4x8_twisted", "2x4-custom", "4X4"}))
+		if err != nil || !fits || physical != "4x4" {
+			t.Fatalf("findContainingPhysicalTopology() = (%q, %v, %v), want (4x4, true, nil)", physical, fits, err)
+		}
+	})
+
+	t.Run("queryDiscoveredTopologies error propagates on node-pool miss", func(t *testing.T) {
+		orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+		orc.client.KubeClient = &k8stest.MockKubeClient{
+			Namespace: "default",
+			Objects: map[string][]unstructured.Unstructured{
+				"topologies": {testTopologyObject("tpu-topology", "cloud.google.com/gke-tpu-slice-4x4-id")},
+			},
+			ListErrs: map[string]error{
+				"resourceflavors": apierrors.NewServiceUnavailable("kueue busy"),
+			},
+		}
+		orc.clusterDesc.NodePools = []gkeJobNodePool{{
+			Name:            "tpu-pool-2x2",
+			Config:          gkeNodePoolConfig{MachineType: "ct6e-standard-8t"},
+			PlacementPolicy: &gkePlacementPolicy{TpuTopology: "2x2"},
+		}}
+
+		if _, err := orc.verifyStaticSlicingActive("ct6e-standard-8t", "4x4"); !apierrors.IsServiceUnavailable(err) {
+			t.Fatalf("verifyStaticSlicingActive(503) err = %v, want ServiceUnavailable", err)
+		}
+	})
 }
