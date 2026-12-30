@@ -189,16 +189,36 @@ func ValidateTPU7xTwistedTopology(topology, machineType string) (string, error) 
 	return base, nil
 }
 
+// ParseTPUCount parses the explicit chip count from a GCE TPU machine type suffix
+// (e.g., 4 for "tpu7x-standard-4t" or "ct6e-standard-4t"). Returns 0 when machineType
+// is not a ct*/tpu* machine name with a positive "-<N>t" suffix.
+func ParseTPUCount(machineType string) int {
+	lower := strings.ToLower(strings.TrimSpace(machineType))
+	if !strings.HasPrefix(lower, "ct") && !strings.HasPrefix(lower, "tpu") {
+		return 0
+	}
+	idx := strings.LastIndex(lower, "-")
+	if idx <= 0 || lower[idx-1] == '-' || !strings.HasSuffix(lower, "t") {
+		return 0
+	}
+	numStr := lower[idx+1 : len(lower)-1]
+	if numStr == "" || numStr[0] < '1' || numStr[0] > '9' {
+		return 0
+	}
+	val, err := strconv.Atoi(numStr)
+	if err != nil {
+		return 0
+	}
+	return val
+}
+
 // AcceleratorsPerVM returns the number of accelerator chips/cores per VM for a machine type,
 // parsed from the "-Nt" suffix (e.g. 4 for "ct5lp-hightpu-4t") or machine family defaults.
 func AcceleratorsPerVM(machineType string) int {
-	mt := strings.ToLower(strings.TrimSpace(machineType))
-	// Check for explicit accelerators count in machine_type (e.g., "-4t")
-	if idx := strings.LastIndex(mt, "-"); idx != -1 && strings.HasSuffix(mt, "t") {
-		if val, err := strconv.Atoi(mt[idx+1 : len(mt)-1]); err == nil && val > 0 {
-			return val
-		}
+	if count := ParseTPUCount(machineType); count > 0 {
+		return count
 	}
+	mt := strings.ToLower(strings.TrimSpace(machineType))
 	// Fallback to known machine family defaults
 	for family, defaultAccs := range tpuFamilyDefaults {
 		if strings.Contains(mt, family) {

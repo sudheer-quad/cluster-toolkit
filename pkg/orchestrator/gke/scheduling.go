@@ -426,6 +426,9 @@ func (g *GKEOrchestrator) resolveNodeSelectorAccelerator(job orchestrator.JobDef
 	if profile.IsCPUMachine {
 		return "", false, false, nil
 	}
+	if _, label, ok := g.resolveLocalTPUMachine(job.MachineType); ok {
+		return label, true, false, nil
+	}
 	cap, err := g.fetchMachineCapabilities(job.MachineType, job.ClusterLocation)
 	if err != nil {
 		return "", false, false, fmt.Errorf("failed to fetch machine capabilities: %w", err)

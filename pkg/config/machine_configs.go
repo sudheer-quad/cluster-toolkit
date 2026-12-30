@@ -115,21 +115,9 @@ func extractMachineParams(m *Module, bp Blueprint) (string, string, string) {
 	return machineType, zone, project
 }
 
+// ParseTPUCount parses the explicit TPU chip count suffix (e.g., 4 for "ct6e-standard-4t").
 func ParseTPUCount(machineType string) int {
-	lower := strings.ToLower(strings.TrimSpace(machineType))
-	if !strings.HasPrefix(lower, "ct") && !strings.HasPrefix(lower, "tpu") {
-		return 0
-	}
-	parts := strings.Split(lower, "-")
-	suffix := parts[len(parts)-1]
-	if !strings.HasSuffix(suffix, "t") {
-		return 0
-	}
-	var count int
-	if _, err := fmt.Sscanf(suffix, "%dt", &count); err != nil {
-		return 0
-	}
-	return count
+	return hardware.ParseTPUCount(machineType)
 }
 
 // ResolveAcceleratorInfo returns the number and type of accelerators for a given machine type.

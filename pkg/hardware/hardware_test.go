@@ -838,3 +838,40 @@ func TestTopologyOverflowGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTPUCount_AndAcceleratorsPerVM(t *testing.T) {
+	t.Parallel()
+	parseCases := []struct {
+		machineType string
+		wantCount   int
+		wantAccelVM int
+	}{
+		{"tpu7x-standard-4t", 4, 4},
+		{"tpu7x-standard-1t", 1, 1},
+		{"ct6e-standard-8t", 8, 8},
+		{" CT5LP-HIGHTPU-4T ", 4, 4},
+		{"ct5p-hbm-2t", 2, 2},
+		{"tpu-v5-lite-podslice", 0, 4},
+		{"ct5l", 0, 8},
+		{"v5e", 0, 8},
+		{"tpu7x-standard-0t", 0, 4},
+		{"tpu7x-standard-04t", 0, 4},
+		{"tpu7x-standard-+4t", 0, 4},
+		{"tpu7x-standard--4t", 0, 4},
+		{"tpu7x-standard-4at", 0, 4},
+		{"tpu7x-standard-abct", 0, 4},
+		{"tpu4t", 0, 4},
+		{"n1-standard-4", 0, 4},
+		{"g2-standard-48", 0, 4},
+		{"custom-4t", 0, 4},
+		{"", 0, 4},
+	}
+	for _, tc := range parseCases {
+		if got := ParseTPUCount(tc.machineType); got != tc.wantCount {
+			t.Errorf("ParseTPUCount(%q) = %d, want %d", tc.machineType, got, tc.wantCount)
+		}
+		if got := AcceleratorsPerVM(tc.machineType); got != tc.wantAccelVM {
+			t.Errorf("AcceleratorsPerVM(%q) = %d, want %d", tc.machineType, got, tc.wantAccelVM)
+		}
+	}
+}

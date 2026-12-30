@@ -26,12 +26,14 @@ import (
 	"hpc-toolkit/pkg/orchestrator/k8s"
 	"hpc-toolkit/pkg/shell"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	compute "google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -4359,5 +4361,233 @@ func TestValidateRequestedTopology_SkipsTwistedAndMalformedPhysical(t *testing.T
 	err := orc.validateRequestedTopology("2x2x4", map[string]bool{"4x4x8_twisted": true})
 	if err == nil || !strings.Contains(err.Error(), "not valid for cluster") {
 		t.Fatalf("validateRequestedTopology(twisted only) err = %v, want clean 'not valid for cluster' error", err)
+	}
+}
+
+func TestResolveLocalTPUMachine(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		machineType string
+		napEnabled  bool
+		zones       []string
+		pools       []gkeJobNodePool
+		wantChips   int
+		wantLabel   string
+		wantOK      bool
+	}{
+		{
+			name:        "static cluster-confirmed TPU 7x with pool locations",
+			machineType: "tpu7x-standard-4t",
+			pools:       []gkeJobNodePool{{Name: "tpu-np", Config: gkeNodePoolConfig{MachineType: "tpu7x-standard-4t"}, Locations: []string{"us-central1-a"}}},
+			wantChips:   4,
+			wantLabel:   "tpu7x",
+			wantOK:      true,
+		},
+		{
+			name:        "clusterZones fallback and mixed-case whitespace",
+			machineType: " CT6E-STANDARD-8T ",
+			zones:       []string{"us-west8-a"},
+			pools:       []gkeJobNodePool{{Name: "v6e-np", Config: gkeNodePoolConfig{MachineType: " ct6e-standard-8t "}}},
+			wantChips:   8,
+			wantLabel:   "tpu-v6e-slice",
+			wantOK:      true,
+		},
+		{
+			name:        "warm NAP cluster with existing TPU pool",
+			machineType: "ct5lp-hightpu-4t",
+			napEnabled:  true,
+			zones:       []string{"us-west4-a"},
+			pools:       []gkeJobNodePool{{Name: "nap-v5e", Config: gkeNodePoolConfig{MachineType: "ct5lp-hightpu-4t"}}},
+			wantChips:   4,
+			wantLabel:   "tpu-v5-lite-podslice",
+			wantOK:      true,
+		},
+		{
+			name:        "cold NAP cluster without matching pool falls back",
+			machineType: "tpu7x-standard-4t",
+			napEnabled:  true,
+			zones:       []string{"us-west8-a"},
+			pools:       []gkeJobNodePool{{Name: "default-pool", Config: gkeNodePoolConfig{MachineType: "e2-standard-4"}}},
+		},
+		{
+			name:        "warm NAP requesting different TPU shape falls back",
+			machineType: "tpu7x-standard-4t",
+			napEnabled:  true,
+			zones:       []string{"us-west8-a"},
+			pools:       []gkeJobNodePool{{Name: "v6e-np", Config: gkeNodePoolConfig{MachineType: "ct6e-standard-4t"}}},
+		},
+		{
+			name:        "static cluster missing pool falls back",
+			machineType: "tpu7x-standard-4t",
+			zones:       []string{"us-central1-a"},
+		},
+		{
+			name:        "pool without zones and empty clusterZones falls back",
+			machineType: "tpu7x-standard-4t",
+			pools:       []gkeJobNodePool{{Name: "tpu-np", Config: gkeNodePoolConfig{MachineType: "tpu7x-standard-4t"}}},
+		},
+		{
+			name:        "TPU without -Nt suffix falls back",
+			machineType: "tpu-v5-lite-podslice",
+			zones:       []string{"us-central1-a"},
+			pools:       []gkeJobNodePool{{Name: "tpu-np", Config: gkeNodePoolConfig{MachineType: "tpu-v5-lite-podslice"}}},
+		},
+		{
+			name:        "unmapped TPU shape with -Nt suffix falls back",
+			machineType: "tpu99-standard-4t",
+			zones:       []string{"us-central1-a"},
+			pools:       []gkeJobNodePool{{Name: "tpu-np", Config: gkeNodePoolConfig{MachineType: "tpu99-standard-4t"}}},
+		},
+		{
+			name:        "GPU machine type returns false",
+			machineType: "a3-highgpu-8g",
+			zones:       []string{"us-central1-a"},
+			pools:       []gkeJobNodePool{{Name: "gpu-np", Config: gkeNodePoolConfig{MachineType: "a3-highgpu-8g"}}},
+		},
+		{
+			name:        "CPU machine type returns false",
+			machineType: "c3-standard-44",
+			zones:       []string{"us-central1-a"},
+			pools:       []gkeJobNodePool{{Name: "cpu-np", Config: gkeNodePoolConfig{MachineType: "c3-standard-44"}}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orc := newTestGKEOrchestrator(nil)
+			orc.napEnabled = tc.napEnabled
+			orc.clusterZones = tc.zones
+			orc.clusterDesc.NodePools = tc.pools
+
+			chips, label, ok := orc.resolveLocalTPUMachine(tc.machineType)
+			if ok != tc.wantOK || chips != tc.wantChips || label != tc.wantLabel {
+				t.Errorf("resolveLocalTPUMachine(%q) = (%d, %q, %v), want (%d, %q, %v)",
+					tc.machineType, chips, label, ok, tc.wantChips, tc.wantLabel, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestResolveLocalTPUMachine_CapacityFastPath(t *testing.T) {
+	t.Parallel()
+	mtClient := &countingMachineTypeClient{
+		lookup: func(_, _, mt string) (*compute.MachineType, error) {
+			return nil, fmt.Errorf("unexpected MachineTypes.Get for cluster-confirmed TPU %q", mt)
+		},
+	}
+	orc := newTestGKEOrchestrator(nil)
+	orc.projectID = "test-proj"
+	orc.clusterZones = []string{"us-central1-a"}
+	orc.clusterDesc.NodePools = []gkeJobNodePool{{
+		Name:   "tpu7x-pool",
+		Config: gkeNodePoolConfig{MachineType: "tpu7x-standard-4t"},
+	}}
+	orc.machineTypeClient = mtClient
+
+	job := orchestrator.JobDefinition{
+		ComputeType:     "tpu7x-standard-4t",
+		MachineType:     "tpu7x-standard-4t",
+		Topology:        "2x2x4",
+		ClusterLocation: "us-central1",
+	}
+	if err := orc.dynamicallyCalculateNodesPerSlice(&job); err != nil {
+		t.Fatalf("dynamicallyCalculateNodesPerSlice() err = %v", err)
+	}
+	if job.NodesPerSlice != 4 {
+		t.Errorf("NodesPerSlice = %d, want 4", job.NodesPerSlice)
+	}
+
+	_, _, gpu, tpu, err := orc.calculateResourceLimits(k8s.ManifestOptions{
+		ComputeType:     "tpu7x-standard-4t",
+		MachineType:     "tpu7x-standard-4t",
+		ClusterLocation: "us-central1",
+	}, k8s.JobProfile{IsTPU: true})
+	if err != nil || gpu != "" || tpu != "4" {
+		t.Fatalf("calculateResourceLimits() = (gpu=%q, tpu=%q, err=%v), want (\"\", \"4\", nil)", gpu, tpu, err)
+	}
+	if got := mtClient.total.Load(); got != 0 {
+		t.Errorf("MachineTypes.Get calls = %d, want 0 on cluster-confirmed TPU fast-path", got)
+	}
+}
+
+func TestResolveLocalTPUMachine_CapacityMissingPoolFallbacks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cold NAP TPU preserves 404 fail-fast via MachineTypes.Get", func(t *testing.T) {
+		mtClient := &countingMachineTypeClient{
+			lookup: func(_, _, _ string) (*compute.MachineType, error) {
+				return nil, &googleapi.Error{Code: http.StatusNotFound, Message: "machine type not found"}
+			},
+		}
+		orc := newTestGKEOrchestrator(nil)
+		orc.projectID = "test-proj"
+		orc.napEnabled = true
+		orc.clusterZones = []string{"us-west8-a"}
+		orc.machineTypeClient = mtClient
+
+		_, _, _, _, err := orc.calculateResourceLimits(k8s.ManifestOptions{
+			ComputeType:     "tpu7x-standard-4t",
+			MachineType:     "tpu7x-standard-4t",
+			ClusterLocation: "us-west8",
+		}, k8s.JobProfile{IsTPU: true})
+		if err == nil || !strings.Contains(err.Error(), "machine type not found") || mtClient.total.Load() != 1 {
+			t.Fatalf("cold NAP 404 = (err=%v, calls=%d), want 404 error with 1 MachineTypes.Get call", err, mtClient.total.Load())
+		}
+	})
+
+	t.Run("static cluster missing TPU pool preserves NAP-disabled fail-fast", func(t *testing.T) {
+		mtClient := &countingMachineTypeClient{}
+		orc := newTestGKEOrchestrator(nil)
+		orc.projectID = "test-proj"
+		orc.clusterZones = []string{"us-central1-a"}
+		orc.machineTypeClient = mtClient
+
+		_, _, _, _, err := orc.calculateResourceLimits(k8s.ManifestOptions{
+			ComputeType:     "tpu7x-standard-4t",
+			MachineType:     "tpu7x-standard-4t",
+			ClusterLocation: "us-central1",
+		}, k8s.JobProfile{IsTPU: true})
+		if err == nil || !strings.Contains(err.Error(), "Node Auto-Provisioning is disabled") || mtClient.total.Load() != 0 {
+			t.Fatalf("static missing pool = (err=%v, calls=%d), want NAP-disabled error with 0 calls", err, mtClient.total.Load())
+		}
+	})
+}
+
+func TestResolveLocalTPUMachine_NonFastPathShapesCallMachineTypesGet(t *testing.T) {
+	t.Parallel()
+	mtClient := &countingMachineTypeClient{
+		lookup: func(_, _, mt string) (*compute.MachineType, error) {
+			switch mt {
+			case "tpu99-standard-4t":
+				return &compute.MachineType{Name: mt, GuestCpus: 96, MemoryMb: 196608, Accelerators: []*compute.MachineTypeAccelerators{{GuestAcceleratorCount: 4, GuestAcceleratorType: "tpu99-slice"}}}, nil
+			case "a3-highgpu-8g":
+				return &compute.MachineType{Name: mt, GuestCpus: 208, MemoryMb: 1916928, Accelerators: []*compute.MachineTypeAccelerators{{GuestAcceleratorCount: 8, GuestAcceleratorType: "nvidia-h100-80gb"}}}, nil
+			default:
+				return &compute.MachineType{Name: mt, GuestCpus: 44, MemoryMb: 180224}, nil
+			}
+		},
+	}
+	orc := newTestGKEOrchestrator(nil)
+	orc.projectID = "test-proj"
+	orc.clusterZones = []string{"us-central1-a"}
+	orc.clusterDesc.NodePools = []gkeJobNodePool{
+		{Name: "tpu99-np", Config: gkeNodePoolConfig{MachineType: "tpu99-standard-4t"}},
+		{Name: "gpu-np", Config: gkeNodePoolConfig{MachineType: "a3-highgpu-8g"}},
+		{Name: "cpu-np", Config: gkeNodePoolConfig{MachineType: "c3-standard-44"}},
+	}
+	orc.machineTypeClient = mtClient
+
+	if count, _, err := orc.resolveAcceleratorLimitCount(k8s.ManifestOptions{ComputeType: "tpu99-standard-4t", MachineType: "tpu99-standard-4t", ClusterLocation: "us-central1"}, "tpu99-slice"); err != nil || count != 4 {
+		t.Fatalf("resolveAcceleratorLimitCount(unknown TPU) = (%d, %v), want (4, nil)", count, err)
+	}
+	if count, _, err := orc.resolveAcceleratorLimitCount(k8s.ManifestOptions{ComputeType: "a3-highgpu-8g", MachineType: "a3-highgpu-8g", ClusterLocation: "us-central1"}, "nvidia-h100-80gb"); err != nil || count != 8 {
+		t.Fatalf("resolveAcceleratorLimitCount(GPU) = (%d, %v), want (8, nil)", count, err)
+	}
+	if prof, err := orc.determineIfCPUMachine("c3-standard-44", "c3-standard-44", "us-central1"); err != nil || !prof.IsCPUMachine || prof.CapacityCount != 44 {
+		t.Fatalf("determineIfCPUMachine(CPU) = (%+v, %v), want CPU with 44 vCPUs", prof, err)
+	}
+	if got := mtClient.total.Load(); got != 3 {
+		t.Errorf("MachineTypes.Get calls = %d, want 3 (unknown TPU + GPU + CPU)", got)
 	}
 }

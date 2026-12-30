@@ -16,6 +16,8 @@ package gke
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -26,6 +28,8 @@ import (
 	"hpc-toolkit/pkg/orchestrator/k8s"
 	"hpc-toolkit/pkg/shell"
 
+	compute "google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1067,5 +1071,126 @@ func TestPredefinedMachineFamily(t *testing.T) {
 		if got := predefinedMachineFamily(mt); got != want {
 			t.Errorf("predefinedMachineFamily(%q) = %q, want %q", mt, got, want)
 		}
+	}
+}
+
+func TestResolveNodeSelectorAccelerator_LocalTPUFastPath(t *testing.T) {
+	t.Parallel()
+	mtClient := &countingMachineTypeClient{
+		lookup: func(_, _, mt string) (*compute.MachineType, error) {
+			return nil, fmt.Errorf("unexpected MachineTypes.Get for %q", mt)
+		},
+	}
+	orc := newTestGKEOrchestrator(nil)
+	orc.projectID = "test-proj"
+	orc.clusterZones = []string{"us-central1-a"}
+	orc.clusterDesc.NodePools = []gkeJobNodePool{
+		{Name: "tpu7x-pool", Config: gkeNodePoolConfig{MachineType: "tpu7x-standard-4t"}},
+		{Name: "v6e-pool", Config: gkeNodePoolConfig{MachineType: "ct6e-standard-8t"}},
+	}
+	orc.machineTypeClient = mtClient
+
+	for _, tc := range []struct {
+		name      string
+		machine   string
+		profile   k8s.JobProfile
+		wantLabel string
+		wantTPU   bool
+	}{
+		{name: "cluster-confirmed TPU 7x", machine: "tpu7x-standard-4t", profile: k8s.JobProfile{IsTPU: true}, wantLabel: "tpu7x", wantTPU: true},
+		{name: "cluster-confirmed TPU v6e mixed-case", machine: " CT6E-STANDARD-8T ", profile: k8s.JobProfile{IsTPU: true}, wantLabel: "tpu-v6e-slice", wantTPU: true},
+		{name: "CPU profile bypasses accelerator lookup", machine: "tpu7x-standard-4t", profile: k8s.JobProfile{IsCPUMachine: true}, wantLabel: "", wantTPU: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			label, isTPU, isGPU, err := orc.resolveNodeSelectorAccelerator(orchestrator.JobDefinition{
+				ComputeType:     tc.machine,
+				MachineType:     tc.machine,
+				ClusterLocation: "us-central1",
+			}, tc.profile)
+			if err != nil || label != tc.wantLabel || isTPU != tc.wantTPU || isGPU {
+				t.Errorf("resolveNodeSelectorAccelerator() = (%q, tpu=%v, gpu=%v, %v), want (%q, tpu=%v, gpu=false, nil)",
+					label, isTPU, isGPU, err, tc.wantLabel, tc.wantTPU)
+			}
+		})
+	}
+	if got := mtClient.total.Load(); got != 0 {
+		t.Errorf("MachineTypes.Get calls = %d, want 0", got)
+	}
+}
+
+func TestResolveNodeSelectorAccelerator_MissingPoolFallbacks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cold NAP TPU falls back to MachineTypes.Get and preserves 404 fail-fast", func(t *testing.T) {
+		mtClient := &countingMachineTypeClient{
+			lookup: func(_, _, _ string) (*compute.MachineType, error) {
+				return nil, &googleapi.Error{Code: http.StatusNotFound, Message: "not available in zone"}
+			},
+		}
+		orc := newTestGKEOrchestrator(nil)
+		orc.projectID = "test-proj"
+		orc.napEnabled = true
+		orc.clusterZones = []string{"us-west8-a"}
+		orc.machineTypeClient = mtClient
+
+		_, _, _, err := orc.resolveNodeSelectorAccelerator(orchestrator.JobDefinition{
+			ComputeType:     "tpu7x-standard-4t",
+			MachineType:     "tpu7x-standard-4t",
+			ClusterLocation: "us-west8",
+		}, k8s.JobProfile{IsTPU: true})
+		if err == nil || !strings.Contains(err.Error(), "not available in zone") || mtClient.total.Load() != 1 {
+			t.Fatalf("cold NAP fallback = (err=%v, calls=%d), want 404 with 1 MachineTypes.Get call", err, mtClient.total.Load())
+		}
+	})
+
+	t.Run("static missing TPU pool preserves NAP-disabled fail-fast", func(t *testing.T) {
+		mtClient := &countingMachineTypeClient{}
+		orc := newTestGKEOrchestrator(nil)
+		orc.projectID = "test-proj"
+		orc.clusterZones = []string{"us-central1-a"}
+		orc.machineTypeClient = mtClient
+
+		_, _, _, err := orc.resolveNodeSelectorAccelerator(orchestrator.JobDefinition{
+			ComputeType:     "tpu7x-standard-4t",
+			MachineType:     "tpu7x-standard-4t",
+			ClusterLocation: "us-central1",
+		}, k8s.JobProfile{IsTPU: true})
+		if err == nil || !strings.Contains(err.Error(), "Node Auto-Provisioning is disabled") || mtClient.total.Load() != 0 {
+			t.Fatalf("static missing pool = (err=%v, calls=%d), want NAP-disabled error with 0 calls", err, mtClient.total.Load())
+		}
+	})
+}
+
+func TestResolveNodeSelectorAccelerator_UnknownTPUAndGPUFallback(t *testing.T) {
+	t.Parallel()
+	mtClient := &countingMachineTypeClient{
+		lookup: func(_, _, mt string) (*compute.MachineType, error) {
+			if mt == "tpu99-standard-4t" {
+				return &compute.MachineType{Name: mt, Accelerators: []*compute.MachineTypeAccelerators{{GuestAcceleratorCount: 4, GuestAcceleratorType: "tpu99-slice"}}}, nil
+			}
+			return &compute.MachineType{Name: mt, Accelerators: []*compute.MachineTypeAccelerators{{GuestAcceleratorCount: 1, GuestAcceleratorType: "nvidia-l4"}}}, nil
+		},
+	}
+	orc := newTestGKEOrchestrator(nil)
+	orc.projectID = "test-proj"
+	orc.clusterZones = []string{"us-central1-a"}
+	orc.clusterDesc.NodePools = []gkeJobNodePool{
+		{Name: "tpu99-np", Config: gkeNodePoolConfig{MachineType: "tpu99-standard-4t"}},
+		{Name: "gpu-np", Config: gkeNodePoolConfig{MachineType: "g2-standard-12"}},
+	}
+	orc.machineTypeClient = mtClient
+
+	if label, isTPU, isGPU, err := orc.resolveNodeSelectorAccelerator(orchestrator.JobDefinition{
+		ComputeType: "tpu99-standard-4t", MachineType: "tpu99-standard-4t", ClusterLocation: "us-central1",
+	}, k8s.JobProfile{IsTPU: true}); err != nil || label != "tpu99-slice" || !isTPU || isGPU {
+		t.Fatalf("unknown TPU = (%q, tpu=%v, gpu=%v, %v), want (tpu99-slice, true, false, nil)", label, isTPU, isGPU, err)
+	}
+	if label, isTPU, isGPU, err := orc.resolveNodeSelectorAccelerator(orchestrator.JobDefinition{
+		ComputeType: "nvidia-l4", MachineType: "g2-standard-12", ClusterLocation: "us-central1",
+	}, k8s.JobProfile{}); err != nil || label != "nvidia-l4" || isTPU || !isGPU {
+		t.Fatalf("GPU = (%q, tpu=%v, gpu=%v, %v), want (nvidia-l4, false, true, nil)", label, isTPU, isGPU, err)
+	}
+	if got := mtClient.total.Load(); got != 2 {
+		t.Errorf("MachineTypes.Get calls = %d, want 2", got)
 	}
 }

@@ -40,12 +40,13 @@ import (
 
 // getZonesForMachineType finds all candidate zones hosting the specified machineType in the cluster's node pools.
 func (g *GKEOrchestrator) getZonesForMachineType(machineType string) []string {
-	if strings.TrimSpace(machineType) == "" {
+	target := strings.TrimSpace(machineType)
+	if target == "" {
 		return nil
 	}
 	seen := make(map[string]struct{})
 	for _, np := range g.clusterDesc.NodePools {
-		if !strings.EqualFold(np.Config.MachineType, machineType) {
+		if !strings.EqualFold(strings.TrimSpace(np.Config.MachineType), target) {
 			continue
 		}
 		locs := np.Locations
@@ -60,6 +61,25 @@ func (g *GKEOrchestrator) getZonesForMachineType(machineType string) []string {
 	}
 
 	return slices.Sorted(maps.Keys(seen))
+}
+
+// resolveLocalTPUMachine resolves chip count and GKE TPU accelerator label locally from
+// cached cluster metadata (clusters.get) and embedded hardware mappings when a node pool
+// with machineType is already confirmed on the cluster.
+func (g *GKEOrchestrator) resolveLocalTPUMachine(machineType string) (chips int, accelLabel string, ok bool) {
+	trimmed := strings.TrimSpace(machineType)
+	if !hardware.IsTPU(trimmed) || len(g.getZonesForMachineType(trimmed)) == 0 {
+		return 0, "", false
+	}
+	chips = config.ParseTPUCount(trimmed)
+	if chips <= 0 {
+		return 0, "", false
+	}
+	accelLabel = k8s.GenerateGKENodeSelectorLabel(trimmed)
+	if accelLabel == "" || strings.EqualFold(accelLabel, trimmed) {
+		return 0, "", false
+	}
+	return chips, accelLabel, true
 }
 
 func (g *GKEOrchestrator) napCandidateZones() []string {
@@ -422,6 +442,9 @@ func (g *GKEOrchestrator) attachedPoolAccelerator(computeType, machineType strin
 }
 
 func (g *GKEOrchestrator) resolveAcceleratorLimitCount(opts k8s.ManifestOptions, mapped string) (int, string, error) {
+	if chips, _, ok := g.resolveLocalTPUMachine(opts.MachineType); ok {
+		return chips, mapped, nil
+	}
 	cap, err := g.fetchMachineCapabilities(opts.MachineType, opts.ClusterLocation)
 	if err != nil {
 		return 0, mapped, fmt.Errorf("failed to resolve machine type %s: %w", opts.MachineType, err)
@@ -943,15 +966,7 @@ func (g *GKEOrchestrator) dynamicallyCalculateNodesPerSlice(job *orchestrator.Jo
 		return fmt.Errorf("could not resolve TPU topology for the provided machine type: %q", job.MachineType)
 	}
 	machineType := job.MachineType
-	var accelsPerVM int
-	cap, err := g.fetchMachineCapabilities(machineType, job.ClusterLocation)
-	if err != nil {
-		logging.Warn("Failed to fetch machine capacity for %s: %v. Falling back to static defaults.", machineType, err)
-	} else if len(cap.Accelerators) > 0 {
-		accelsPerVM = cap.Accelerators[0].Count
-	} else {
-		logging.Warn("Machine capabilities for %s reported no accelerators. Falling back to static defaults.", machineType)
-	}
+	accelsPerVM := g.resolveTPUNodeChipsPerVM(machineType, job.ClusterLocation)
 	nodes, err := hardware.CalculateAcceleratorNodes(machineType, job.Topology, accelsPerVM)
 	if err != nil {
 		return fmt.Errorf("failed to calculate nodes from topology: %w", err)
@@ -962,6 +977,22 @@ func (g *GKEOrchestrator) dynamicallyCalculateNodesPerSlice(job *orchestrator.Jo
 	}
 	logging.Info("Dynamically determined nodes_per_slice for %s: %d", job.Topology, job.NodesPerSlice)
 	return nil
+}
+
+func (g *GKEOrchestrator) resolveTPUNodeChipsPerVM(machineType, location string) int {
+	if chips, _, ok := g.resolveLocalTPUMachine(machineType); ok {
+		return chips
+	}
+	cap, err := g.fetchMachineCapabilities(machineType, location)
+	if err != nil {
+		logging.Warn("Failed to fetch machine capacity for %s: %v. Falling back to static defaults.", machineType, err)
+		return 0
+	}
+	if len(cap.Accelerators) > 0 {
+		return cap.Accelerators[0].Count
+	}
+	logging.Warn("Machine capabilities for %s reported no accelerators. Falling back to static defaults.", machineType)
+	return 0
 }
 
 func (g *GKEOrchestrator) queryAllMachineTypes() []string {
