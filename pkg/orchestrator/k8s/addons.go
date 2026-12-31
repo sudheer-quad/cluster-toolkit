@@ -325,6 +325,10 @@ func lastReadFailure(err error) string {
 // checkServiceEndpointsReady reports whether a Service has a ready endpoint. A Forbidden read counts as
 // ready, like the other RBAC-tolerant checks; client-init and 401 auth errors fail fast unwrapped, while
 // transient API read errors wrap errEndpointsUnreadable so webhook polling retries them.
+func logEndpointsForbiddenWarning(namespace, service string) {
+	logging.Warn("Insufficient RBAC permissions to read %s endpoints in %s (403 Forbidden). Skipping endpoint readiness check.", service, namespace)
+}
+
 func (c *Client) checkServiceEndpointsReady(namespace, service string) (ready, forbidden bool, err error) {
 	kc, err := c.RequireKubeClient()
 	if err != nil {
@@ -332,7 +336,7 @@ func (c *Client) checkServiceEndpointsReady(namespace, service string) (ready, f
 	}
 	ready, forbidden, err = probeServiceEndpointsReadyWithClient(kc, namespace, service)
 	if forbidden {
-		logging.Warn("Insufficient RBAC permissions to read %s endpoints in %s (403 Forbidden). Skipping endpoint readiness check.", service, namespace)
+		logEndpointsForbiddenWarning(namespace, service)
 	}
 	return ready, forbidden, err
 }
@@ -1021,12 +1025,26 @@ func resolveForbiddenAddonPresence(check forbiddenAddonCheck) (bool, bool) {
 }
 
 func (c *Client) classifyJobSetRaw(kc KubeClient) (jobSetRawProbe, error) {
-	crdExists, crdForbidden, err := ProbeGVRResourceExists(kc, CRDGVR, "crd", jobSetCRDName, "")
-	if err != nil {
-		return jobSetRawProbe{}, fmt.Errorf("failed to check for the JobSet CRD: %w", err)
+	var (
+		crdExists, crdForbidden bool
+		crdErr                  error
+		epReady, epForbidden    bool
+		epErr                   error
+		wg                      sync.WaitGroup
+	)
+	wg.Go(func() {
+		crdExists, crdForbidden, crdErr = ProbeGVRResourceExists(kc, CRDGVR, "crd", jobSetCRDName, "")
+	})
+	wg.Go(func() {
+		epReady, epForbidden, epErr = probeServiceEndpointsReadyWithClient(kc, jobSetNamespace, jobSetWebhookServiceName)
+	})
+	wg.Wait()
+
+	if crdErr != nil {
+		return jobSetRawProbe{}, fmt.Errorf("failed to check for the JobSet CRD: %w", crdErr)
 	}
 	if crdExists && !crdForbidden {
-		return c.classifyJobSetWithCRD(kc)
+		return c.classifyJobSetWithCRDResult(kc, epReady, epForbidden, epErr)
 	}
 	serviceExists, svcForbidden, err := ProbeGVRResourceExists(kc, ServiceGVR, "service", jobSetWebhookServiceName, jobSetNamespace)
 	if err != nil {
@@ -1037,13 +1055,17 @@ func (c *Client) classifyJobSetRaw(kc KubeClient) (jobSetRawProbe, error) {
 		crdForbidden: crdForbidden,
 		svcExists:    serviceExists,
 		svcForbidden: svcForbidden,
+		epReady:      epReady,
+		epForbidden:  epForbidden,
+		epErr:        epErr,
+		checkedEP:    true,
 	}, nil
 }
 
 func (c *Client) finalizeJobSetProbe(raw jobSetRawProbe) jobSetAddonProbe {
 	if raw.ready {
 		if raw.epForbidden {
-			logging.Warn("Insufficient RBAC permissions to read %s endpoints in %s (403 Forbidden). Skipping endpoint readiness check.", jobSetWebhookServiceName, jobSetNamespace)
+			logEndpointsForbiddenWarning(jobSetNamespace, jobSetWebhookServiceName)
 		}
 		if raw.svcForbidden {
 			logging.Warn("Insufficient RBAC permissions to read service %s (403 Forbidden). Assuming it exists.", jobSetWebhookServiceName)
@@ -1070,11 +1092,17 @@ func (c *Client) finalizeJobSetProbe(raw jobSetRawProbe) jobSetAddonProbe {
 	if raw.svcForbidden && !confirmedAbsent {
 		logging.Warn("Insufficient RBAC permissions to read service %s (403 Forbidden). Assuming it exists.", jobSetWebhookServiceName)
 	}
-	return classifyJobSetPresence(crdExists, serviceExists)
+	probe := classifyJobSetPresence(crdExists, serviceExists)
+	if probe.state == addonStateInstalled && raw.checkedEP {
+		probe.epReady = raw.epReady
+		probe.epForbidden = raw.epForbidden
+		probe.epErr = raw.epErr
+		probe.checkedEP = true
+	}
+	return probe
 }
 
-func (c *Client) classifyJobSetWithCRD(kc KubeClient) (jobSetRawProbe, error) {
-	ready, epForbidden, epErr := probeServiceEndpointsReadyWithClient(kc, jobSetNamespace, jobSetWebhookServiceName)
+func (c *Client) classifyJobSetWithCRDResult(kc KubeClient, ready, epForbidden bool, epErr error) (jobSetRawProbe, error) {
 	if epErr != nil && !errors.Is(epErr, errEndpointsUnreadable) {
 		return jobSetRawProbe{}, epErr
 	}
@@ -1126,10 +1154,16 @@ func classifyJobSetPresence(crdExists, serviceExists bool) jobSetAddonProbe {
 }
 
 func (c *Client) ensureJobSetProbeReady(probe jobSetAddonProbe) error {
-	if probe.checkedEP && probe.epReady {
-		return nil
-	}
 	if probe.checkedEP {
+		if probe.epErr != nil && !errors.Is(probe.epErr, errEndpointsUnreadable) {
+			return fmt.Errorf("JobSet is installed but its webhook is not ready, and gcluster did not modify the existing JobSet installation: %w", probe.epErr)
+		}
+		if probe.epForbidden {
+			logEndpointsForbiddenWarning(jobSetNamespace, jobSetWebhookServiceName)
+		}
+		if probe.epReady {
+			return nil
+		}
 		logging.Info("Service %s/%s has no ready endpoint yet; the JobSet controller may be starting or restarting. Waiting up to %s...",
 			jobSetNamespace, jobSetWebhookServiceName, jobSetWebhookWaitTimeout)
 		if err := c.pollJobSetWebhookEndpoints(1, time.Now(), probe.epErr == nil, probe.epErr); err != nil {
@@ -1143,6 +1177,25 @@ func (c *Client) ensureJobSetProbeReady(probe jobSetAddonProbe) error {
 	return nil
 }
 
+// ProbeAddonsRaw runs read-only JobSet and Kueue probes concurrently via kc without emitting logs,
+// allowing callers to overlap add-on classification with other independent read-only checks.
+func (c *Client) ProbeAddonsRaw(kc KubeClient) AddonRawProbe {
+	jsDisabled := c.IsEnvTruthy(DisableJobSetEnvVar)
+	kueueDisabled := c.IsEnvTruthy(DisableKueueEnvVar)
+	if jsDisabled && kueueDisabled {
+		return AddonRawProbe{probed: true, jsDisabled: true, kueueDisabled: true}
+	}
+	jsRaw, kueueRaw, err := c.probeAddonsConcurrently(kc, !jsDisabled, !kueueDisabled)
+	return AddonRawProbe{
+		probed:        true,
+		jsDisabled:    jsDisabled,
+		kueueDisabled: kueueDisabled,
+		jsRaw:         jsRaw,
+		kueueRaw:      kueueRaw,
+		err:           err,
+	}
+}
+
 // PlanClusterAddons classifies JobSet and Kueue into {Installed, Partial, Missing, Disabled},
 // fails fast on Partial installations without mutating cluster state, verifies read-only health of installed
 // add-ons before prompting, and decides which add-on mutations to execute under policy.
@@ -1151,6 +1204,22 @@ func (c *Client) PlanClusterAddons(job *orchestrator.JobDefinition, dryRun bool,
 	if err != nil {
 		return AddonDecision{}, err
 	}
+	return c.planClusterAddonsFromProbes(job, jsProbe, kueueProbe, dryRun, policy)
+}
+
+// PlanClusterAddonsFromRaw completes add-on planning from a prefetched AddonRawProbe in exact sequential order.
+func (c *Client) PlanClusterAddonsFromRaw(job *orchestrator.JobDefinition, dryRun bool, policy AddonPolicy, raw AddonRawProbe) (AddonDecision, error) {
+	if !raw.probed {
+		return c.PlanClusterAddons(job, dryRun, policy)
+	}
+	jsProbe, kueueProbe, err := c.finalizeAddonsFromRaw(raw, policy)
+	if err != nil {
+		return AddonDecision{}, err
+	}
+	return c.planClusterAddonsFromProbes(job, jsProbe, kueueProbe, dryRun, policy)
+}
+
+func (c *Client) planClusterAddonsFromProbes(job *orchestrator.JobDefinition, jsProbe jobSetAddonProbe, kueueProbe kueueAddonProbe, dryRun bool, policy AddonPolicy) (AddonDecision, error) {
 	if err := c.verifyInstalledAddonsReadOnly(jsProbe, kueueProbe, dryRun, policy); err != nil {
 		return AddonDecision{}, err
 	}
@@ -1176,7 +1245,7 @@ func (c *Client) PlanClusterAddons(job *orchestrator.JobDefinition, dryRun bool,
 // (for example offline or when the user chose to continue without upgrading).
 func (c *Client) VerifyDeferredKueueWebhook(decision AddonDecision, dryRun bool) error {
 	if !dryRun && decision.kueueProbe.state == addonStateInstalled && decision.kueueNeedsUpgrade {
-		return c.verifyKueueWebhookReady(decision.kueueProbe.dep, decision.kueueProbe.depForbidden)
+		return c.verifyKueueWebhookReady(decision.kueueProbe)
 	}
 	return nil
 }
@@ -1276,20 +1345,24 @@ func (c *Client) probeAddonsConcurrently(kc KubeClient, probeJS, probeKueue bool
 	return jsRaw, kueueRaw, nil
 }
 
-func (c *Client) classifyBothAddons(policy AddonPolicy) (jobSetAddonProbe, kueueAddonProbe, error) {
-	jsDisabled := c.IsEnvTruthy(DisableJobSetEnvVar)
-	kueueDisabled := c.IsEnvTruthy(DisableKueueEnvVar)
+func logDisabledAddons(jsDisabled, kueueDisabled bool) {
 	if jsDisabled {
 		logging.Info("%s is set; disabling JobSet and using standalone batch/v1 Indexed Job.", DisableJobSetEnvVar)
 	}
 	if kueueDisabled {
 		logging.Info("%s is set; skipping Kueue queueing.", DisableKueueEnvVar)
 	}
+}
+
+func (c *Client) classifyBothAddons(policy AddonPolicy) (jobSetAddonProbe, kueueAddonProbe, error) {
+	jsDisabled := c.IsEnvTruthy(DisableJobSetEnvVar)
+	kueueDisabled := c.IsEnvTruthy(DisableKueueEnvVar)
 	if jsDisabled && kueueDisabled {
-		return jobSetAddonProbe{state: addonStateDisabled}, kueueAddonProbe{state: addonStateDisabled}, nil
+		return c.finalizeAddonsFromRaw(AddonRawProbe{probed: true, jsDisabled: true, kueueDisabled: true}, policy)
 	}
 	kc, err := c.RequireKubeClient()
 	if err != nil {
+		logDisabledAddons(jsDisabled, kueueDisabled)
 		if !jsDisabled {
 			return jobSetAddonProbe{}, kueueAddonProbe{}, fmt.Errorf("failed to check for the JobSet CRD: %w", err)
 		}
@@ -1297,18 +1370,33 @@ func (c *Client) classifyBothAddons(policy AddonPolicy) (jobSetAddonProbe, kueue
 	}
 
 	jsRaw, kueueRaw, err := c.probeAddonsConcurrently(kc, !jsDisabled, !kueueDisabled)
-	if err != nil {
-		return jobSetAddonProbe{}, kueueAddonProbe{}, err
+	return c.finalizeAddonsFromRaw(AddonRawProbe{
+		probed:        true,
+		jsDisabled:    jsDisabled,
+		kueueDisabled: kueueDisabled,
+		jsRaw:         jsRaw,
+		kueueRaw:      kueueRaw,
+		err:           err,
+	}, policy)
+}
+
+func (c *Client) finalizeAddonsFromRaw(raw AddonRawProbe, policy AddonPolicy) (jobSetAddonProbe, kueueAddonProbe, error) {
+	logDisabledAddons(raw.jsDisabled, raw.kueueDisabled)
+	if raw.jsDisabled && raw.kueueDisabled {
+		return jobSetAddonProbe{state: addonStateDisabled}, kueueAddonProbe{state: addonStateDisabled}, nil
+	}
+	if raw.err != nil {
+		return jobSetAddonProbe{}, kueueAddonProbe{}, raw.err
 	}
 
 	// Emit deferred probe logs and any 403 /apis/<group> discovery fallbacks sequentially in deterministic order.
 	jsProbe := jobSetAddonProbe{state: addonStateDisabled}
-	if !jsDisabled {
-		jsProbe = c.finalizeJobSetProbe(jsRaw)
+	if !raw.jsDisabled {
+		jsProbe = c.finalizeJobSetProbe(raw.jsRaw)
 	}
 	kueueProbe := kueueAddonProbe{state: addonStateDisabled}
-	if !kueueDisabled {
-		kueueProbe = c.finalizeKueueProbe(kueueRaw, policy)
+	if !raw.kueueDisabled {
+		kueueProbe = c.finalizeKueueProbe(raw.kueueRaw, policy)
 	}
 	if jsProbe.state == addonStatePartial {
 		return jobSetAddonProbe{}, kueueAddonProbe{}, c.partialJobSetInstallError(jsProbe.crdExists)
@@ -1329,7 +1417,7 @@ func (c *Client) verifyInstalledAddonsReadOnly(jsProbe jobSetAddonProbe, kueuePr
 		}
 	}
 	if kueueProbe.state == addonStateInstalled && !c.needsKueueUpgrade(kueueProbe, policy) {
-		return c.verifyKueueWebhookReady(kueueProbe.dep, kueueProbe.depForbidden)
+		return c.verifyKueueWebhookReady(kueueProbe)
 	}
 	return nil
 }

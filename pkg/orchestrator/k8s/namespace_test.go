@@ -238,6 +238,34 @@ func TestValidateNamespaceExists(t *testing.T) {
 	})
 }
 
+func TestProbeAndFinalizeTargetNamespaceCheck(t *testing.T) {
+	t.Parallel()
+	c := newTestClient(func(o *Client) { o.KubeContext = "ctx-1" })
+	if err := c.EmptyTargetNamespaceError("clus"); err == nil || !strings.Contains(err.Error(), "target namespace cannot be empty") {
+		t.Errorf("EmptyTargetNamespaceError() = %v", err)
+	}
+
+	kc := &k8stest.MockKubeClient{
+		Objects: map[string][]unstructured.Unstructured{
+			"namespaces": {{Object: map[string]any{"metadata": map[string]any{"name": "ml"}}}},
+		},
+	}
+	if err := c.FinalizeTargetNamespaceCheck("clus", "ml", ProbeNamespaceExists(kc, "ml")); err != nil {
+		t.Errorf("existing namespace err = %v, want nil", err)
+	}
+	if err := c.FinalizeTargetNamespaceCheck("clus", "missing", ProbeNamespaceExists(kc, "missing")); err == nil || !strings.Contains(err.Error(), `target namespace "missing" does not exist`) {
+		t.Errorf("missing namespace err = %v", err)
+	}
+	forb := apierrors.NewForbidden(NamespaceGVR.GroupResource(), "ml", errors.New("denied"))
+	if err := c.FinalizeTargetNamespaceCheck("clus", "ml", forb); err != nil {
+		t.Errorf("403 namespace err = %v, want nil (warn and proceed)", err)
+	}
+	boom := errors.New("timeout")
+	if err := c.FinalizeTargetNamespaceCheck("clus", "ml", boom); !errors.Is(err, boom) {
+		t.Errorf("unexpected namespace err = %v, want wrapped %v", err, boom)
+	}
+}
+
 // With a pinned context the namespace comes from that context, not from a cluster-name lookup.
 func TestGetCurrentNamespace_PrefersPinnedContext(t *testing.T) {
 	cfg := k8stest.KubeconfigWith("https://127.0.0.1:6443", nil, nil, "other") // TestContext has namespace team-ns

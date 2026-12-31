@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"hpc-toolkit/pkg/logging"
 	"hpc-toolkit/pkg/orchestrator"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -134,16 +135,20 @@ func parseConditions(conditions []interface{}, statusStr *string, completionTime
 var kubeMetaCodecs = func() serializer.CodecFactory {
 	s := runtime.NewScheme()
 	metav1.AddToGroupVersion(s, schema.GroupVersion{Version: "v1"})
+	if err := metav1.AddMetaToScheme(s); err != nil {
+		panic(fmt.Sprintf("failed to register meta.k8s.io types: %v", err))
+	}
 	return serializer.NewCodecFactory(s)
 }()
 
 const (
-	defaultKubeClientTimeout = 15 * time.Second
-	defaultKubeListTimeout   = 30 * time.Second
-	defaultKubeWriteTimeout  = 30 * time.Second
-	defaultKubeClientQPS     = 50
-	defaultKubeClientBurst   = 100
-	ssaFieldManager          = "gcluster"
+	defaultKubeClientTimeout        = 15 * time.Second
+	defaultKubeListTimeout          = 30 * time.Second
+	defaultKubeWriteTimeout         = 30 * time.Second
+	defaultKubeClientQPS            = 50
+	defaultKubeClientBurst          = 100
+	ssaFieldManager                 = "gcluster"
+	partialObjectMetadataListAccept = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"
 )
 
 var (
@@ -234,14 +239,18 @@ func (r *restGVRDiscoverer) discoverGroupVersionResources(ctx context.Context, g
 	return &list, nil
 }
 
-func withDefaultKubeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+func withKubeTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, defaultKubeClientTimeout)
+	return context.WithTimeout(ctx, timeout)
+}
+
+func withDefaultKubeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return withKubeTimeout(ctx, defaultKubeClientTimeout)
 }
 
 // SetDynamicClient injects a dynamic.Interface, marks it unmanaged so context switches preserve test
@@ -550,12 +559,19 @@ func (d *DefaultKubeClient) resource(gvr schema.GroupVersionResource, namespace 
 
 // ListResources returns the raw objects of gvr in namespace matching labelSelector and fieldSelector.
 func (d *DefaultKubeClient) ListResources(gvr schema.GroupVersionResource, namespace, labelSelector, fieldSelector string) ([]unstructured.Unstructured, error) {
+	return d.listResourcesWithContext(context.Background(), gvr, namespace, labelSelector, fieldSelector)
+}
+
+func (d *DefaultKubeClient) listResourcesWithContext(ctx context.Context, gvr schema.GroupVersionResource, namespace, labelSelector, fieldSelector string) ([]unstructured.Unstructured, error) {
 	r, err := d.resource(gvr, namespace)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultKubeListTimeout)
+	ctx, cancel := withKubeTimeout(ctx, defaultKubeListTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	list, err := r.List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector,
 		FieldSelector: fieldSelector,
@@ -564,6 +580,63 @@ func (d *DefaultKubeClient) ListResources(gvr schema.GroupVersionResource, names
 		return nil, err
 	}
 	return list.Items, nil
+}
+
+// ListNodeMetadata fetches cluster Node PartialObjectMetadata via discClient's shared *rest.RESTClient
+// with Accept: application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io, falling back to
+// ListResources when discClient is nil.
+func (d *DefaultKubeClient) ListNodeMetadata(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error) {
+	if d.discClient == nil || d.discClient.restClient == nil {
+		return d.listNodeMetadataFallback(ctx, labelSelector)
+	}
+	ctx, cancel := withKubeTimeout(ctx, defaultKubeListTimeout)
+	defer cancel()
+	req := d.discClient.restClient.Get().
+		AbsPath("/api/v1/nodes").
+		SetHeader("Accept", partialObjectMetadataListAccept)
+	if labelSelector != "" {
+		req = req.Param("labelSelector", labelSelector)
+	}
+	res := req.Do(ctx)
+	if err := res.Error(); err != nil {
+		return nil, err
+	}
+	raw, _ := res.Raw()
+	var list metav1.PartialObjectMetadataList
+	decoded, _, err := kubeMetaCodecs.UniversalDeserializer().Decode(raw, nil, &list)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode Node PartialObjectMetadataList: %w", err)
+	}
+	metaList, ok := decoded.(*metav1.PartialObjectMetadataList)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type %T for Node PartialObjectMetadataList", decoded)
+	}
+	return metaList.Items, nil
+}
+
+func (d *DefaultKubeClient) listNodeMetadataFallback(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error) {
+	items, err := d.listResourcesWithContext(ctx, NodeGVR, "", labelSelector, "")
+	if err != nil {
+		return nil, err
+	}
+	return unstructuredToPartialObjectMetadata(items), nil
+}
+
+func unstructuredToPartialObjectMetadata(items []unstructured.Unstructured) []metav1.PartialObjectMetadata {
+	out := make([]metav1.PartialObjectMetadata, len(items))
+	for i, item := range items {
+		out[i] = metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            item.GetName(),
+				Namespace:       item.GetNamespace(),
+				UID:             item.GetUID(),
+				ResourceVersion: item.GetResourceVersion(),
+				Labels:          maps.Clone(item.GetLabels()),
+				Annotations:     maps.Clone(item.GetAnnotations()),
+			},
+		}
+	}
+	return out
 }
 
 // GetResource returns the raw object of gvr named name.

@@ -335,7 +335,7 @@ func (c *Client) collectAndCacheLocalQueues(ns string, items []unstructured.Unst
 }
 
 func (c *Client) resolveExplicitK8sLocalQueue(job *orchestrator.JobDefinition, ns string) error {
-	cleanName, err := parseKueueQueueName(job.KueueQueueName)
+	cleanName, err := ParseKueueQueueName(job.KueueQueueName)
 	if err != nil {
 		return err
 	}
@@ -394,9 +394,9 @@ func ExtractURIPart(uri, key string) string {
 	return ""
 }
 
-// parseKueueQueueName extracts and validates the Kueue LocalQueue name.
+// ParseKueueQueueName extracts and validates the Kueue LocalQueue name.
 // Supports bare names ("my-queue") and resource paths ("namespaces/default/localQueues/my-queue").
-func parseKueueQueueName(raw string) (string, error) {
+func ParseKueueQueueName(raw string) (string, error) {
 	queueName := strings.TrimSuffix(strings.TrimSpace(raw), "/")
 	if strings.Contains(queueName, "/") {
 		queueName = ExtractURIPart(queueName, "localQueues")
@@ -416,22 +416,10 @@ func parseKueueQueueName(raw string) (string, error) {
 	return queueName, nil
 }
 
-// ResolveKueueQueue resolves which Kueue LocalQueue to use for job submission.
-// The returned bool is true when the queue name was auto-discovered from an
-// existing LocalQueue list in the namespace (so callers don't need to re-fetch it).
-func (c *Client) ResolveKueueQueue(requestedQueueName, ns string) (string, bool, error) {
-	if requestedQueueName != "" {
-		cleanName, err := parseKueueQueueName(requestedQueueName)
-		if err != nil {
-			return "", false, err
-		}
-		logging.Info("Using provided Kueue LocalQueue: %s", cleanName)
-		return cleanName, false, nil
-	}
-
-	queues, err := c.ListLocalQueues(ns)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to query LocalQueues in namespace %s: %w", ns, err)
+// ResolveKueueQueueFromList applies discovery selection and logging to an already-fetched LocalQueue list.
+func (c *Client) ResolveKueueQueueFromList(queues []string, listErr error, ns string) (string, bool, error) {
+	if listErr != nil {
+		return "", false, fmt.Errorf("failed to query LocalQueues in namespace %s: %w", ns, listErr)
 	}
 	if len(queues) == 0 {
 		logging.Info("No LocalQueues found. Defaulting to '%s'.", DefaultLocalQueue)
@@ -443,6 +431,23 @@ func (c *Client) ResolveKueueQueue(requestedQueueName, ns string) (string, bool,
 		return "", false, err
 	}
 	return selected, true, nil
+}
+
+// ResolveKueueQueue resolves which Kueue LocalQueue to use for job submission.
+// The returned bool is true when the queue name was auto-discovered from an
+// existing LocalQueue list in the namespace (so callers don't need to re-fetch it).
+func (c *Client) ResolveKueueQueue(requestedQueueName, ns string) (string, bool, error) {
+	if requestedQueueName != "" {
+		cleanName, err := ParseKueueQueueName(requestedQueueName)
+		if err != nil {
+			return "", false, err
+		}
+		logging.Info("Using provided Kueue LocalQueue: %s", cleanName)
+		return cleanName, false, nil
+	}
+
+	queues, err := c.ListLocalQueues(ns)
+	return c.ResolveKueueQueueFromList(queues, err, ns)
 }
 
 func selectDiscoveredLocalQueue(queues []string) (string, error) {
@@ -461,17 +466,23 @@ func selectDiscoveredLocalQueue(queues []string) (string, error) {
 	return "", fmt.Errorf("multiple LocalQueues found (%v) and no standard '%s' or '%s' present. Please specify which one to use using --queue flag", queues, DefaultLocalQueue, multisliceLocalQueue)
 }
 
+// ListLocalQueuesWithClient returns existing LocalQueue names in ns using a pre-resolved KubeClient,
+// safe for concurrent read fan-outs.
+func (c *Client) ListLocalQueuesWithClient(kc KubeClient, ns string) ([]string, error) {
+	items, err := c.ListKueueResource(kc, "localqueues", ns, "")
+	if err != nil {
+		return nil, err
+	}
+	return c.collectAndCacheLocalQueues(ns, items), nil
+}
+
 // ListLocalQueues returns a slice of existing LocalQueue names in the given namespace.
 func (c *Client) ListLocalQueues(ns string) ([]string, error) {
 	kc, err := c.RequireKubeClient()
 	if err != nil {
 		return nil, err
 	}
-	items, err := c.ListKueueResource(kc, "localqueues", ns, "")
-	if err != nil {
-		return nil, err
-	}
-	return c.collectAndCacheLocalQueues(ns, items), nil
+	return c.ListLocalQueuesWithClient(kc, ns)
 }
 
 // ListClusterQueues returns sorted names of existing ClusterQueues in the cluster.
@@ -494,13 +505,9 @@ func (c *Client) ListClusterQueues() ([]string, error) {
 	return names, nil
 }
 
-// CheckLocalQueueExists checks if a LocalQueue with the given name exists in the namespace.
-// 403 Forbidden propagates as an error (callers rely on it to surface RBAC restrictions).
-func (c *Client) CheckLocalQueueExists(name, ns string) (bool, error) {
-	kc, err := c.RequireKubeClient()
-	if err != nil {
-		return false, fmt.Errorf("failed to check localqueue status: %w", err)
-	}
+// CheckLocalQueueExistsWithClient checks if a named LocalQueue exists in ns using a pre-resolved KubeClient,
+// safe for concurrent read fan-outs.
+func (c *Client) CheckLocalQueueExistsWithClient(kc KubeClient, name, ns string) (bool, error) {
 	obj, err := c.GetKueueResource(kc, "localqueues", ns, name)
 	if err == nil {
 		c.cacheLocalQueueClusterQueue(ns, obj)
@@ -510,6 +517,16 @@ func (c *Client) CheckLocalQueueExists(name, ns string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("failed to check localqueue status: %w", err)
+}
+
+// CheckLocalQueueExists checks if a LocalQueue with the given name exists in the namespace.
+// 403 Forbidden propagates as an error (callers rely on it to surface RBAC restrictions).
+func (c *Client) CheckLocalQueueExists(name, ns string) (bool, error) {
+	kc, err := c.RequireKubeClient()
+	if err != nil {
+		return false, fmt.Errorf("failed to check localqueue status: %w", err)
+	}
+	return c.CheckLocalQueueExistsWithClient(kc, name, ns)
 }
 
 // CheckClusterQueueExists checks if a ClusterQueue with the given name exists in the cluster.
@@ -800,14 +817,22 @@ func (c *Client) partialKueueInstallError(crdInstalled bool) error {
 }
 
 func (c *Client) classifyKueueRaw(kc KubeClient) (kueueRawProbe, error) {
-	var raw kueueRawProbe
-	var crdErr, depErr error
-	var wg sync.WaitGroup
+	var (
+		crdInstalled, crdForbidden bool
+		dep                        *appsv1.Deployment
+		depInstalled, depForbidden bool
+		epReady, epForbidden       bool
+		crdErr, depErr, epErr      error
+		wg                         sync.WaitGroup
+	)
 	wg.Go(func() {
-		raw.crdInstalled, raw.crdForbidden, crdErr = ProbeGVRResourceExists(kc, CRDGVR, "Kueue CRD", KueueCRDName, "")
+		crdInstalled, crdForbidden, crdErr = ProbeGVRResourceExists(kc, CRDGVR, "Kueue CRD", KueueCRDName, "")
 	})
 	wg.Go(func() {
-		raw.dep, raw.depInstalled, raw.depForbidden, depErr = probeKueueDeploymentWithClient(kc)
+		dep, depInstalled, depForbidden, depErr = probeKueueDeploymentWithClient(kc)
+	})
+	wg.Go(func() {
+		epReady, epForbidden, epErr = probeServiceEndpointsReadyWithClient(kc, kueueNamespace, kueueWebhookService)
 	})
 	wg.Wait()
 
@@ -817,7 +842,17 @@ func (c *Client) classifyKueueRaw(kc KubeClient) (kueueRawProbe, error) {
 	if depErr != nil {
 		return kueueRawProbe{}, fmt.Errorf("failed to verify Kueue deployment status: %w", depErr)
 	}
-	return raw, nil
+	return kueueRawProbe{
+		crdInstalled: crdInstalled,
+		crdForbidden: crdForbidden,
+		dep:          dep,
+		depInstalled: depInstalled,
+		depForbidden: depForbidden,
+		epReady:      epReady,
+		epForbidden:  epForbidden,
+		epErr:        epErr,
+		checkedEP:    true,
+	}, nil
 }
 
 func (c *Client) finalizeKueueProbe(raw kueueRawProbe, policy AddonPolicy) kueueAddonProbe {
@@ -851,7 +886,14 @@ func (c *Client) finalizeKueueProbe(raw kueueRawProbe, policy AddonPolicy) kueue
 	case !raw.depInstalled:
 		logging.Info("Kueue deployment not found.")
 	}
-	return c.buildKueueAddonProbe(crdInstalled, depInstalled, raw.depForbidden, raw.dep, policy)
+	probe := c.buildKueueAddonProbe(crdInstalled, depInstalled, raw.depForbidden, raw.dep, policy)
+	if probe.state == addonStateInstalled && raw.checkedEP {
+		probe.epReady = raw.epReady
+		probe.epForbidden = raw.epForbidden
+		probe.epErr = raw.epErr
+		probe.checkedEP = true
+	}
+	return probe
 }
 
 func (c *Client) buildKueueAddonProbe(crdInstalled, depInstalled, depForbidden bool, dep *appsv1.Deployment, policy AddonPolicy) kueueAddonProbe {
@@ -894,16 +936,16 @@ func (c *Client) needsKueueUpgrade(probe kueueAddonProbe, policy AddonPolicy) bo
 	return policy.UpgradeOutdatedKueue && probe.currentVersion != "" && isVersionBelow(probe.currentVersion, DefaultKueueVersion)
 }
 
-func (c *Client) verifyKueueWebhookReady(dep *appsv1.Deployment, depForbidden bool) error {
+func (c *Client) verifyKueueWebhookReady(probe kueueAddonProbe) error {
 	var err error
-	if depForbidden {
-		err = c.waitForKueueEndpoints()
+	if probe.depForbidden {
+		err = c.waitForKueueEndpointsFromProbe(probe)
 	} else {
-		err = c.waitForKueueWebhookFast(dep)
+		err = c.waitForKueueWebhookFastFromProbe(probe)
 	}
 	if err != nil {
 		cmd := KubectlCommandLine(c.KubeContext, "get", "deployment", kueueControllerDeployment, "-n", kueueNamespace)
-		if depForbidden {
+		if probe.depForbidden {
 			return fmt.Errorf("kueue is installed but currently unhealthy. Ask a cluster administrator to check deployment health with '%s': %w", cmd, err)
 		}
 		return fmt.Errorf("kueue is installed but currently unhealthy. Please check deployment health with '%s': %w", cmd, err)
@@ -1027,6 +1069,13 @@ func (c *Client) deleteAllKueueResources() error {
 	return c.deleteKueueDeployment()
 }
 
+func (c *Client) waitForKueueWebhookFastFromProbe(probe kueueAddonProbe) error {
+	if !isKueueDeploymentRolledOut(probe.dep) {
+		return c.waitForKueueWebhookFast(probe.dep)
+	}
+	return c.waitForKueueEndpointsFromProbe(probe)
+}
+
 func (c *Client) waitForKueueWebhookFast(dep *appsv1.Deployment) error {
 	if !isKueueDeploymentRolledOut(dep) {
 		logging.Info("Waiting up to 10 minutes for the Kueue controller to roll out...")
@@ -1050,10 +1099,30 @@ func (c *Client) waitForKueueWebhook() error {
 	return c.probeKueueWebhookReadiness()
 }
 
+func (c *Client) waitForKueueEndpointsFromProbe(probe kueueAddonProbe) error {
+	if !probe.checkedEP {
+		return c.waitForKueueEndpoints()
+	}
+	if probe.epErr != nil && !errors.Is(probe.epErr, errEndpointsUnreadable) {
+		return probe.epErr
+	}
+	if probe.epForbidden {
+		logEndpointsForbiddenWarning(kueueNamespace, kueueWebhookService)
+	}
+	if probe.epReady {
+		logging.Info("Kueue webhook service endpoints are available.")
+		return nil
+	}
+	logging.Info("Waiting up to 2 minutes for Kueue webhook service endpoints to become ready...")
+	return c.pollKueueEndpoints(1, time.Now(), probe.epErr)
+}
+
 func (c *Client) waitForKueueEndpoints() error {
-	start := time.Now()
-	var lastErr error
-	for i := 0; i < 40; i++ {
+	return c.pollKueueEndpoints(0, time.Now(), nil)
+}
+
+func (c *Client) pollKueueEndpoints(startAttempt int, start time.Time, lastErr error) error {
+	for i := startAttempt; i < 40; i++ {
 		if i > 0 {
 			if time.Since(start)+kueueEndpointPollInterval >= kueueEndpointWaitTimeout {
 				break
@@ -1165,11 +1234,8 @@ func (c *Client) validateK8sPriorityClass(requested string) error {
 	return nil
 }
 
-func (c *Client) getClusterPriorityClasses() ([]string, error) {
-	kc, err := c.RequireKubeClient()
-	if err != nil {
-		return nil, fmt.Errorf("failed to list priority classes: %w", err)
-	}
+// ListPriorityClasses fetches cluster PriorityClass names via kc without logging or mutating.
+func ListPriorityClasses(kc KubeClient) ([]string, error) {
 	items, err := kc.ListResources(priorityClassGVR, "", "", "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list priority classes: %w", err)
@@ -1181,6 +1247,14 @@ func (c *Client) getClusterPriorityClasses() ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+func (c *Client) getClusterPriorityClasses() ([]string, error) {
+	kc, err := c.RequireKubeClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list priority classes: %w", err)
+	}
+	return ListPriorityClasses(kc)
 }
 
 func hasUserPriorityClasses(existing []string) bool {
@@ -1231,12 +1305,12 @@ func (c *Client) EnsurePriorityClassesInstalled() error {
 	return c.installPriorityClasses()
 }
 
-// EnsureAndValidatePriorityClass installs default PriorityClasses when none exist and verifies requested exists.
-func (c *Client) EnsureAndValidatePriorityClass(requested string) error {
+// FinalizeEnsureAndValidatePriorityClass installs default PriorityClasses when none exist
+// and validates requested against a pre-fetched PriorityClass list.
+func (c *Client) FinalizeEnsureAndValidatePriorityClass(requested string, existing []string, err error) error {
 	if requested == "" {
 		return nil
 	}
-	existing, err := c.getClusterPriorityClasses()
 	if err != nil {
 		if IsForbiddenError(err) {
 			logging.Warn("Insufficient RBAC permissions to list priority classes (403 Forbidden). Skipping PriorityClass install/validation for %q.", requested)
@@ -1257,6 +1331,15 @@ func (c *Client) EnsureAndValidatePriorityClass(requested string) error {
 		return fmt.Errorf("priority class %q does not exist in the cluster. Available priority classes are: %v", requested, existing)
 	}
 	return nil
+}
+
+// EnsureAndValidatePriorityClass installs default PriorityClasses when none exist and verifies requested exists.
+func (c *Client) EnsureAndValidatePriorityClass(requested string) error {
+	if requested == "" {
+		return nil
+	}
+	existing, err := c.getClusterPriorityClasses()
+	return c.FinalizeEnsureAndValidatePriorityClass(requested, existing, err)
 }
 
 // --- Kueue Workload status, discovery, and wait helpers ---

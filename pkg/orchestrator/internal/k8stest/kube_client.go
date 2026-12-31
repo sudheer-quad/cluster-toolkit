@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"hpc-toolkit/pkg/orchestrator"
+	"maps"
 	"slices"
 	"sync"
 
@@ -82,6 +83,7 @@ type MockKubeClient struct {
 	FilterLabels           bool
 	GetFunc                func(gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error)
 	ListFunc               func(gvr schema.GroupVersionResource, namespace, labelSelector, fieldSelector string) ([]unstructured.Unstructured, error)
+	ListNodeMetadataFunc   func(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error)
 }
 
 func (m *MockKubeClient) ListWorkloads(namespace string, workloadName string) ([]string, error) {
@@ -176,6 +178,33 @@ func (m *MockKubeClient) ListResources(gvr schema.GroupVersionResource, namespac
 			continue
 		}
 		out = append(out, *obj.DeepCopy())
+	}
+	return out, nil
+}
+
+func (m *MockKubeClient) ListNodeMetadata(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error) {
+	m.mu.Lock()
+	fn := m.ListNodeMetadataFunc
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, labelSelector)
+	}
+	items, err := m.ListResources(schema.GroupVersionResource{Version: "v1", Resource: "nodes"}, "", labelSelector, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metav1.PartialObjectMetadata, len(items))
+	for i, item := range items {
+		out[i] = metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            item.GetName(),
+				Namespace:       item.GetNamespace(),
+				UID:             item.GetUID(),
+				ResourceVersion: item.GetResourceVersion(),
+				Labels:          maps.Clone(item.GetLabels()),
+				Annotations:     maps.Clone(item.GetAnnotations()),
+			},
+		}
 	}
 	return out, nil
 }

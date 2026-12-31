@@ -16,6 +16,7 @@ package gke
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"hpc-toolkit/pkg/config"
@@ -39,12 +40,13 @@ import (
 
 // getZonesForMachineType finds all candidate zones hosting the specified machineType in the cluster's node pools.
 func (g *GKEOrchestrator) getZonesForMachineType(machineType string) []string {
-	if strings.TrimSpace(machineType) == "" {
+	target := strings.TrimSpace(machineType)
+	if target == "" {
 		return nil
 	}
 	seen := make(map[string]struct{})
 	for _, np := range g.clusterDesc.NodePools {
-		if !strings.EqualFold(np.Config.MachineType, machineType) {
+		if !strings.EqualFold(strings.TrimSpace(np.Config.MachineType), target) {
 			continue
 		}
 		locs := np.Locations
@@ -59,6 +61,25 @@ func (g *GKEOrchestrator) getZonesForMachineType(machineType string) []string {
 	}
 
 	return slices.Sorted(maps.Keys(seen))
+}
+
+// resolveLocalTPUMachine resolves chip count and GKE TPU accelerator label locally from
+// cached cluster metadata (clusters.get) and embedded hardware mappings when a node pool
+// with machineType is already confirmed on the cluster.
+func (g *GKEOrchestrator) resolveLocalTPUMachine(machineType string) (chips int, accelLabel string, ok bool) {
+	trimmed := strings.TrimSpace(machineType)
+	if !hardware.IsTPU(trimmed) || len(g.getZonesForMachineType(trimmed)) == 0 {
+		return 0, "", false
+	}
+	chips = config.ParseTPUCount(trimmed)
+	if chips <= 0 {
+		return 0, "", false
+	}
+	accelLabel = k8s.GenerateGKENodeSelectorLabel(trimmed)
+	if accelLabel == "" || strings.EqualFold(accelLabel, trimmed) {
+		return 0, "", false
+	}
+	return chips, accelLabel, true
 }
 
 func (g *GKEOrchestrator) napCandidateZones() []string {
@@ -85,7 +106,7 @@ func (g *GKEOrchestrator) resolveCandidateZonesForMachineType(machineType, zone 
 	if npZones := g.getZonesForMachineType(machineType); len(npZones) > 0 {
 		return npZones, true, nil
 	}
-	if !g.napEnabled && !g.clusterDesc.Autoscaling.EnableNodeAutoprovisioning {
+	if !g.isNAPEnabled() {
 		return nil, true, fmt.Errorf("failed to fetch machine capabilities for %s: no node pool matching machine type found and GKE Node Auto-Provisioning is disabled", machineType)
 	}
 	if candidates := g.napCandidateZones(); len(candidates) > 0 {
@@ -421,6 +442,9 @@ func (g *GKEOrchestrator) attachedPoolAccelerator(computeType, machineType strin
 }
 
 func (g *GKEOrchestrator) resolveAcceleratorLimitCount(opts k8s.ManifestOptions, mapped string) (int, string, error) {
+	if chips, _, ok := g.resolveLocalTPUMachine(opts.MachineType); ok {
+		return chips, mapped, nil
+	}
 	cap, err := g.fetchMachineCapabilities(opts.MachineType, opts.ClusterLocation)
 	if err != nil {
 		return 0, mapped, fmt.Errorf("failed to resolve machine type %s: %w", opts.MachineType, err)
@@ -942,15 +966,7 @@ func (g *GKEOrchestrator) dynamicallyCalculateNodesPerSlice(job *orchestrator.Jo
 		return fmt.Errorf("could not resolve TPU topology for the provided machine type: %q", job.MachineType)
 	}
 	machineType := job.MachineType
-	var accelsPerVM int
-	cap, err := g.fetchMachineCapabilities(machineType, job.ClusterLocation)
-	if err != nil {
-		logging.Warn("Failed to fetch machine capacity for %s: %v. Falling back to static defaults.", machineType, err)
-	} else if len(cap.Accelerators) > 0 {
-		accelsPerVM = cap.Accelerators[0].Count
-	} else {
-		logging.Warn("Machine capabilities for %s reported no accelerators. Falling back to static defaults.", machineType)
-	}
+	accelsPerVM := g.resolveTPUNodeChipsPerVM(machineType, job.ClusterLocation)
 	nodes, err := hardware.CalculateAcceleratorNodes(machineType, job.Topology, accelsPerVM)
 	if err != nil {
 		return fmt.Errorf("failed to calculate nodes from topology: %w", err)
@@ -961,6 +977,22 @@ func (g *GKEOrchestrator) dynamicallyCalculateNodesPerSlice(job *orchestrator.Jo
 	}
 	logging.Info("Dynamically determined nodes_per_slice for %s: %d", job.Topology, job.NodesPerSlice)
 	return nil
+}
+
+func (g *GKEOrchestrator) resolveTPUNodeChipsPerVM(machineType, location string) int {
+	if chips, _, ok := g.resolveLocalTPUMachine(machineType); ok {
+		return chips
+	}
+	cap, err := g.fetchMachineCapabilities(machineType, location)
+	if err != nil {
+		logging.Warn("Failed to fetch machine capacity for %s: %v. Falling back to static defaults.", machineType, err)
+		return 0
+	}
+	if len(cap.Accelerators) > 0 {
+		return cap.Accelerators[0].Count
+	}
+	logging.Warn("Machine capabilities for %s reported no accelerators. Falling back to static defaults.", machineType)
+	return 0
 }
 
 func (g *GKEOrchestrator) queryAllMachineTypes() []string {
@@ -1004,17 +1036,16 @@ func (g *GKEOrchestrator) resolveTopology(job *orchestrator.JobDefinition) (stri
 		return "", false, err
 	}
 
-	if normTopo == "" {
-		topo, err := hardware.ResolveTopologyForChips(job.ComputeType, job.MachineType)
-		if err == nil {
-			logging.Info("Auto-resolved topology %s for shorthand %s", topo, job.ComputeType)
-			job.Topology = topo
-			normTopo = topo
-		} else {
-			if !errors.Is(err, hardware.ErrInvalidAcceleratorTypeFormat) {
-				return "", false, err
-			}
-		}
+	normTopo, err = resolveShorthandTopology(job, normTopo)
+	if err != nil {
+		return "", false, err
+	}
+
+	if fastTopo, ok, err := g.tryFastPathTopology(job.MachineType, normTopo); err != nil {
+		return "", false, err
+	} else if ok {
+		g.topologyCache[cacheKey] = cachedTopology{topology: fastTopo, isDynamicSlicing: false}
+		return fastTopo, false, nil
 	}
 
 	logging.Info("Auto-discovering Topology for %s...", job.MachineType)
@@ -1024,18 +1055,75 @@ func (g *GKEOrchestrator) resolveTopology(job *orchestrator.JobDefinition) (stri
 		return "", false, err
 	}
 
-	parts := strings.Split(job.ComputeType, "-")
-	var requestedChips int
-	if len(parts) == 2 {
-		// If parts[1] is not a valid integer, Atoi returns 0.
-		// We ignore the error and fall back to resolving without size restriction.
-		requestedChips, _ = strconv.Atoi(parts[1])
-	}
-	res, err := g.selectTopology(normTopo, topologies, requestedChips)
+	res, err := g.selectTopology(normTopo, topologies, parseRequestedChips(job.ComputeType))
 	if err == nil {
 		g.topologyCache[cacheKey] = cachedTopology{topology: res, isDynamicSlicing: false}
 	}
 	return res, false, err
+}
+
+func resolveShorthandTopology(job *orchestrator.JobDefinition, normTopo string) (string, error) {
+	if normTopo != "" {
+		return normTopo, nil
+	}
+	topo, err := hardware.ResolveTopologyForChips(job.ComputeType, job.MachineType)
+	if err == nil {
+		logging.Info("Auto-resolved topology %s for shorthand %s", topo, job.ComputeType)
+		job.Topology = topo
+		return topo, nil
+	}
+	if !errors.Is(err, hardware.ErrInvalidAcceleratorTypeFormat) {
+		return "", err
+	}
+	return "", nil
+}
+
+func validateLocalTopologySyntax(normTopo string) error {
+	if !hardware.TopologyRegex.MatchString(normTopo) {
+		return fmt.Errorf("provided topology has invalid format %q", normTopo)
+	}
+	return nil
+}
+
+func (g *GKEOrchestrator) isNAPEnabled() bool {
+	return g.napEnabled || g.clusterDesc.Autoscaling.EnableNodeAutoprovisioning
+}
+
+func (g *GKEOrchestrator) matchesNodePoolTopology(machineType, normTopo string) bool {
+	for _, t := range g.nodePoolTopologiesForMachine(machineType) {
+		if strings.EqualFold(strings.TrimSpace(t), normTopo) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GKEOrchestrator) tryFastPathTopology(machineType, normTopo string) (string, bool, error) {
+	if normTopo == "" {
+		return "", false, nil
+	}
+	if g.matchesNodePoolTopology(machineType, normTopo) {
+		logging.Info("Validated provided Topology %s from cached node pool metadata.", normTopo)
+		return normTopo, true, nil
+	}
+	if g.isNAPEnabled() {
+		if err := validateLocalTopologySyntax(normTopo); err != nil {
+			return "", false, err
+		}
+		logging.Info("NAP is enabled. Allowing requested topology %s without cluster topology discovery.", normTopo)
+		return normTopo, true, nil
+	}
+	return "", false, nil
+}
+
+func parseRequestedChips(computeType string) int {
+	parts := strings.Split(computeType, "-")
+	if len(parts) != 2 {
+		return 0
+	}
+	// If parts[1] is not a valid integer, Atoi returns 0 and callers resolve without size restriction.
+	requestedChips, _ := strconv.Atoi(parts[1])
+	return requestedChips
 }
 
 func calculateChipsFromTopology(topology string) int {
@@ -1092,34 +1180,45 @@ func (g *GKEOrchestrator) selectTopology(requested string, topologies map[string
 	return uniqueTops[0], nil
 }
 
+func hasExactTopologyMatch(topologies map[string]bool, normReq string) bool {
+	if topologies[normReq] {
+		return true
+	}
+	for t := range topologies {
+		if strings.EqualFold(strings.TrimSpace(t), normReq) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *GKEOrchestrator) validateRequestedTopology(requested string, topologies map[string]bool) error {
-	if topologies[requested] {
+	normReq := strings.ToLower(strings.TrimSpace(requested))
+	if hasExactTopologyMatch(topologies, normReq) {
 		logging.Info("Validated provided Topology: %s", requested)
 		return nil
 	}
 
-	if g.napEnabled {
+	if g.isNAPEnabled() {
 		logging.Info("NAP is enabled. Allowing requested topology %s which differs from currently discovered limits (may trigger new node pool creation).", requested)
 		return nil
 	}
 
-	for t := range topologies {
-		fit, err := hardware.CheckTopologyContainment(requested, t)
+	_, fit, err := findContainingPhysicalTopology(normReq, maps.Keys(topologies))
+	if err != nil {
+		return fmt.Errorf("failed to check topology containment: %w", err)
+	}
+	if fit {
+		hasSlicing, err := g.hasSlicingTopologies()
 		if err != nil {
-			return fmt.Errorf("failed to check topology containment: %w", err)
+			return err
 		}
-		if fit {
-			hasSlicing, err := g.hasSlicingTopologies()
-			if err != nil {
-				return err
-			}
-			if !hasSlicing {
-				valid := slices.Sorted(maps.Keys(topologies))
-				return fmt.Errorf("requested topology %s fits inside discovered limits but no slicing labels found. It must match discovered limits exactly: %v", requested, valid)
-			}
-			logging.Info("Validated provided Topology: %s", requested)
-			return nil
+		if !hasSlicing {
+			valid := slices.Sorted(maps.Keys(topologies))
+			return fmt.Errorf("requested topology %s fits inside discovered limits but no slicing labels found. It must match discovered limits exactly: %v", requested, valid)
 		}
+		logging.Info("Validated provided Topology: %s", requested)
+		return nil
 	}
 
 	valid := slices.Sorted(maps.Keys(topologies))
@@ -1147,9 +1246,13 @@ func (g *GKEOrchestrator) resolveDynamicSlicingTopology(job *orchestrator.JobDef
 }
 
 func (g *GKEOrchestrator) nodePoolTopologiesForMachine(machineType string) []string {
+	target := strings.TrimSpace(machineType)
+	if target == "" {
+		return nil
+	}
 	var topologies []string
 	for _, np := range g.clusterDesc.NodePools {
-		if !strings.EqualFold(np.Config.MachineType, machineType) {
+		if !strings.EqualFold(strings.TrimSpace(np.Config.MachineType), target) {
 			continue
 		}
 		if topo := nodePoolTopology(np); topo != "" {
@@ -1230,20 +1333,11 @@ func (g *GKEOrchestrator) queryDiscoveredTopologies(accelLabel string, machineTy
 	}
 
 	if len(discovered) == 0 || hasUnpinned {
-		selector := fmt.Sprintf("%s=%s", k8s.GKETPUAcceleratorLabel, accelLabel)
-		nodes, err := kc.ListResources(k8s.NodeGVR, "", selector, "")
+		nodeTopos, err := queryNodeTopologies(kc, accelLabel)
 		if err != nil {
-			if !k8s.IsForbiddenError(err) {
-				return nil, fmt.Errorf("failed to query Nodes for topology: %w", err)
-			}
-			logging.Warn("Insufficient RBAC permissions to query Nodes for topology (403 Forbidden); falling back to node pool metadata topologies.")
-		} else {
-			for _, n := range nodes {
-				if topo := strings.TrimSpace(n.GetLabels()[k8s.GKETPUTopologyLabel]); topo != "" {
-					discovered = append(discovered, topo)
-				}
-			}
+			return nil, err
 		}
+		discovered = append(discovered, nodeTopos...)
 	}
 
 	result := toTopologySet(nodePoolTopologies, discovered)
@@ -1252,6 +1346,25 @@ func (g *GKEOrchestrator) queryDiscoveredTopologies(accelLabel string, machineTy
 	}
 	g.discoveredTopologiesCache[cacheKey] = result
 	return maps.Clone(result), nil
+}
+
+func queryNodeTopologies(kc k8s.KubeClient, accelLabel string) ([]string, error) {
+	selector := fmt.Sprintf("%s=%s", k8s.GKETPUAcceleratorLabel, accelLabel)
+	nodes, err := kc.ListNodeMetadata(context.Background(), selector)
+	if err != nil {
+		if !k8s.IsForbiddenError(err) {
+			return nil, fmt.Errorf("failed to query Nodes for topology: %w", err)
+		}
+		logging.Warn("Insufficient RBAC permissions to query Nodes for topology (403 Forbidden); falling back to node pool metadata topologies.")
+		return nil, nil
+	}
+	var topos []string
+	for _, n := range nodes {
+		if topo := strings.TrimSpace(n.Labels[k8s.GKETPUTopologyLabel]); topo != "" {
+			topos = append(topos, topo)
+		}
+	}
+	return topos, nil
 }
 
 func validateCPUJobResources(machineType, cpuReq, memReq string, profile k8s.JobProfile) error {

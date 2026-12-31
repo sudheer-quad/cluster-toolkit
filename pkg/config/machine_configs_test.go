@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"hpc-toolkit/pkg/hardware"
+
 	"github.com/zclconf/go-cty/cty"
 	compute "google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
@@ -492,11 +494,22 @@ func TestParseCustomMachineType_Int32Bounds(t *testing.T) {
 }
 
 func TestParseTPUCount_CaseInsensitive(t *testing.T) {
-	if got := ParseTPUCount("CT6E-STANDARD-4T"); got != 4 {
-		t.Errorf("ParseTPUCount(CT6E-STANDARD-4T) = %d, want 4", got)
-	}
-	if got := ParseTPUCount("TPU7X-STANDARD-4T"); got != 4 {
-		t.Errorf("ParseTPUCount(TPU7X-STANDARD-4T) = %d, want 4", got)
+	for _, mt := range []string{
+		"CT6E-STANDARD-4T",
+		"TPU7X-STANDARD-4T",
+		" ct5lp-hightpu-8t ",
+		"tpu7x-standard-0t",
+		"tpu7x-standard-04t",
+		"tpu7x-standard-+4t",
+		"tpu7x-standard--4t",
+		"tpu7x-standard-abct",
+		"custom-4t",
+		"n1-standard-4",
+		"",
+	} {
+		if got, want := ParseTPUCount(mt), hardware.ParseTPUCount(mt); got != want {
+			t.Errorf("config.ParseTPUCount(%q) = %d, want hardware.ParseTPUCount = %d", mt, got, want)
+		}
 	}
 }
 

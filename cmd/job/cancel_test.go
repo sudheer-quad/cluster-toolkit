@@ -92,6 +92,10 @@ func (m *mockKubeClient) ListResources(gvr schema.GroupVersionResource, namespac
 	return nil, m.err
 }
 
+func (m *mockKubeClient) ListNodeMetadata(ctx context.Context, labelSelector string) ([]metav1.PartialObjectMetadata, error) {
+	return nil, m.err
+}
+
 func (m *mockKubeClient) GetResource(gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error) {
 	return nil, m.err
 }

@@ -24,6 +24,7 @@ import (
 	"hpc-toolkit/pkg/orchestrator/k8s"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,42 +44,131 @@ var checkpointConfigurationGVR = schema.GroupVersionResource{
 
 // validateClusterState runs all cluster-specific validations to fail early on invalid state.
 func (g *GKEOrchestrator) validateClusterState(job *orchestrator.JobDefinition) error {
-	if err := g.client.ValidateTargetNamespaceExists(job.ClusterName, job.ClusterLocation, job.ProjectID); err != nil {
-		return err
+	_, err := g.validateClusterStateWithPrefetch(job, false)
+	return err
+}
+
+func (g *GKEOrchestrator) validateClusterStateWithPrefetch(job *orchestrator.JobDefinition, includeLocalQueue bool) (localQueuePrefetch, error) {
+	pref, err := g.prefetchClusterEnv(job, includeLocalQueue)
+	if err != nil {
+		return localQueuePrefetch{}, err
 	}
-	if err := g.resolveClusterAddons(job, false); err != nil {
-		return err
+	if err := g.client.FinalizeTargetNamespaceCheck(job.ClusterName, pref.ns, pref.nsErr); err != nil {
+		return localQueuePrefetch{}, err
+	}
+	mutated, err := g.resolveClusterAddonsFromPrefetch(job, false, pref.addons)
+	if err != nil {
+		return localQueuePrefetch{}, err
+	}
+	if mutated {
+		pref.lq = localQueuePrefetch{}
 	}
 	if job.PriorityClassName != "" {
-		if err := g.client.EnsureAndValidatePriorityClass(job.PriorityClassName); err != nil {
-			return err
+		if err := g.client.FinalizeEnsureAndValidatePriorityClass(job.PriorityClassName, pref.priorityClasses, pref.priorityErr); err != nil {
+			return localQueuePrefetch{}, err
 		}
 	}
-	return nil
+	return pref.lq, nil
+}
+
+// prefetchClusterEnv runs independent read-only cluster checks (target namespace, add-on probes,
+// optional PriorityClass list, and optional LocalQueue lookup) concurrently via a pre-resolved
+// KubeClient. All logging, error ordering, prompts, and mutations happen sequentially after wg.Wait().
+func (g *GKEOrchestrator) prefetchClusterEnv(job *orchestrator.JobDefinition, includeLocalQueue bool) (clusterEnvPrefetch, error) {
+	ns, err := g.client.CurrentNamespace(job.ClusterName, job.ClusterLocation, job.ProjectID)
+	if err != nil {
+		return clusterEnvPrefetch{}, err
+	}
+	if ns == "" {
+		return clusterEnvPrefetch{}, g.client.EmptyTargetNamespaceError(job.ClusterName)
+	}
+	kc, err := g.client.RequireKubeClient()
+	if err != nil {
+		return clusterEnvPrefetch{}, fmt.Errorf("failed to initialize Kubernetes client for namespace validation: %w", err)
+	}
+
+	probeAddons := !g.client.Addons.Resolved
+	probePriority := job.PriorityClassName != ""
+	probeLQ := includeLocalQueue && g.client.KueueEnabled()
+
+	var (
+		nsErr           error
+		addons          k8s.AddonRawProbe
+		priorityClasses []string
+		priorityErr     error
+		lq              localQueuePrefetch
+		wg              sync.WaitGroup
+	)
+	wg.Go(func() {
+		nsErr = k8s.ProbeNamespaceExists(kc, ns)
+	})
+	if probeAddons {
+		wg.Go(func() {
+			addons = g.client.ProbeAddonsRaw(kc)
+		})
+	}
+	if probePriority {
+		wg.Go(func() {
+			priorityClasses, priorityErr = k8s.ListPriorityClasses(kc)
+		})
+	}
+	if probeLQ {
+		wg.Go(func() {
+			lq = g.prefetchLocalQueue(kc, ns, job.KueueQueueName)
+		})
+	}
+	wg.Wait()
+
+	return clusterEnvPrefetch{
+		ns:              ns,
+		nsErr:           nsErr,
+		addons:          addons,
+		priorityClasses: priorityClasses,
+		priorityErr:     priorityErr,
+		lq:              lq,
+	}, nil
+}
+
+func (g *GKEOrchestrator) prefetchLocalQueue(kc k8s.KubeClient, ns, requestedQueue string) localQueuePrefetch {
+	if requestedQueue == "" {
+		queues, err := g.client.ListLocalQueuesWithClient(kc, ns)
+		return localQueuePrefetch{checked: true, queues: queues, err: err}
+	}
+	cleanName, err := k8s.ParseKueueQueueName(requestedQueue)
+	if err != nil {
+		return localQueuePrefetch{}
+	}
+	exists, err := g.client.CheckLocalQueueExistsWithClient(kc, cleanName, ns)
+	return localQueuePrefetch{checked: true, explicit: true, name: cleanName, exists: exists, err: err}
 }
 
 // resolveClusterAddons resolves JobSet and Kueue add-ons once per submission via k8s.Client,
 // interleaving GKE-only dynamic-slicing preflight and default ResourceFlavor/ClusterQueue creation.
 func (g *GKEOrchestrator) resolveClusterAddons(job *orchestrator.JobDefinition, dryRun bool) error {
+	_, err := g.resolveClusterAddonsFromPrefetch(job, dryRun, k8s.AddonRawProbe{})
+	return err
+}
+
+func (g *GKEOrchestrator) resolveClusterAddonsFromPrefetch(job *orchestrator.JobDefinition, dryRun bool, raw k8s.AddonRawProbe) (bool, error) {
 	if g.client.Addons.Resolved {
-		return nil
+		return false, nil
 	}
 	policy := k8s.AddonPolicy{
 		AutoInstallNonInteractive: true,
 		UpgradeOutdatedKueue:      true,
 	}
-	decision, err := g.client.PlanClusterAddons(job, dryRun, policy)
+	decision, err := g.client.PlanClusterAddonsFromRaw(job, dryRun, policy, raw)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !decision.HasActions() {
 		if err := g.client.VerifyDeferredKueueWebhook(decision, dryRun); err != nil {
-			return err
+			return false, err
 		}
 		g.client.Addons = decision.Plan
-		return nil
+		return false, nil
 	}
-	return g.executeGKEAddonActions(job.ClusterName, decision)
+	return true, g.executeGKEAddonActions(job.ClusterName, decision)
 }
 
 func (g *GKEOrchestrator) executeGKEAddonActions(clusterName string, decision k8s.AddonDecision) error {
@@ -136,17 +226,22 @@ func (g *GKEOrchestrator) validateTier3Workload(job *orchestrator.JobDefinition,
 }
 
 // Initialize records the project and loads GKE cluster metadata, returning the resolved cluster location
-// (handling regional fallback if necessary).
+// (handling regional fallback if necessary). When location is non-empty, GCLUSTER_REFRESH_CREDENTIALS
+// is unset, and kubeconfig already has a usable gke_<project>_<location>_<cluster> entry, Initialize
+// overlaps ProbeContext with clusters.get so configureKubectl can reuse the verified connection.
 func (g *GKEOrchestrator) Initialize(clusterName, location, projectID string) (string, error) {
 	g.clusterState = clusterState{}
+	g.client.ClearProbedClient()
 	logging.Info("Fetching GKE cluster metadata for '%s'...", clusterName)
-	rawDesc, resolvedLocation, err := g.describeGKECluster(clusterName, location, projectID)
+
+	rawDesc, resolvedLocation, preProbed, err := g.describeAndSpeculativeProbe(clusterName, location, projectID)
 	if err != nil {
 		return "", err
 	}
 
 	var clusterDesc gkeCluster
 	if err := json.Unmarshal(rawDesc, &clusterDesc); err != nil {
+		g.client.ClearProbedClient()
 		return "", fmt.Errorf("failed to parse GKE cluster description: %w", err)
 	}
 
@@ -159,9 +254,47 @@ func (g *GKEOrchestrator) Initialize(clusterName, location, projectID string) (s
 		clusterDesc:       clusterDesc,
 		napEnabled:        clusterDesc.Autoscaling.EnableNodeAutoprovisioning,
 		napLimits:         parseNAPLimits(clusterDesc.Autoscaling),
+		preProbed:         preProbed,
 	}
 
 	return resolvedLocation, nil
+}
+
+func (g *GKEOrchestrator) describeAndSpeculativeProbe(clusterName, location, projectID string) ([]byte, string, preProbedContext, error) {
+	specCtx := g.speculativeProbeContextName(clusterName, location, projectID)
+	if specCtx == "" {
+		rawDesc, resolvedLocation, err := g.describeGKECluster(clusterName, location, projectID)
+		return rawDesc, resolvedLocation, preProbedContext{}, err
+	}
+
+	// Ensure the default describer is initialized on the calling goroutine before fan-out.
+	g.getClusterDescriber()
+	var (
+		rawDesc          []byte
+		resolvedLocation string
+		descErr          error
+		outcome          k8s.ProbeOutcome
+		stderr           string
+		wg               sync.WaitGroup
+	)
+	wg.Go(func() {
+		rawDesc, resolvedLocation, descErr = g.describeGKECluster(clusterName, location, projectID)
+	})
+	wg.Go(func() {
+		outcome, stderr = g.client.ProbeContext(specCtx)
+	})
+	wg.Wait()
+
+	if descErr != nil || !strings.EqualFold(strings.TrimSpace(resolvedLocation), strings.TrimSpace(location)) {
+		g.client.ClearProbedClient()
+		return rawDesc, resolvedLocation, preProbedContext{}, descErr
+	}
+	return rawDesc, resolvedLocation, preProbedContext{
+		contextName: specCtx,
+		outcome:     outcome,
+		stderr:      stderr,
+		valid:       true,
+	}, nil
 }
 
 func (g *GKEOrchestrator) verifyCheckpointConfigurationCR(job *orchestrator.JobDefinition, docRemediationMsg string) error {

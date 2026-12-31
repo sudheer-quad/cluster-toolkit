@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"hpc-toolkit/pkg/logging"
 	"hpc-toolkit/pkg/orchestrator"
 	"hpc-toolkit/pkg/shell"
 
@@ -2126,5 +2127,251 @@ func TestExecuteGKEAddonActions_ResetsGKECachesOnUpgradeFailure(t *testing.T) {
 	}
 	if len(orc.dynamicSlicingCache) != 0 || orc.slicingTopologiesChecked {
 		t.Errorf("expected GKE slicing caches reset even when UpgradeKueue fails, got cache=%v checked=%v", orc.dynamicSlicingCache, orc.slicingTopologiesChecked)
+	}
+}
+
+func newConcurrencyBarrier(t *testing.T, count int) func(string) {
+	t.Helper()
+	arrived := make(chan struct{}, count)
+	release := make(chan struct{})
+	go func() {
+		for range count {
+			<-arrived
+		}
+		close(release)
+	}()
+	return func(label string) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s did not overlap with sibling cluster env reads", label)
+		}
+	}
+}
+
+func TestValidateClusterStateWithPrefetch_ConcurrentReads(t *testing.T) {
+	wait4 := newConcurrencyBarrier(t, 4)
+
+	base := testHealthyAddonsKubeClient("default")
+	base.Objects["priorityclasses"] = []unstructured.Unstructured{testPriorityClassObject("high")}
+	base.Objects["localqueues"] = []unstructured.Unstructured{
+		{Object: map[string]any{
+			"metadata": map[string]any{"name": "default", "namespace": "default"},
+			"spec":     map[string]any{"clusterQueue": "default"},
+		}},
+	}
+	kc := &k8stest.MockKubeClient{
+		Namespace:  "default",
+		GetCounts:  map[string]int{},
+		ListCounts: map[string]int{},
+		GetFunc: func(gvr schema.GroupVersionResource, ns, name string) (*unstructured.Unstructured, error) {
+			if gvr.Resource == "namespaces" || (gvr.Resource == "customresourcedefinitions" && name == "jobsets.jobset.x-k8s.io") {
+				wait4(gvr.Resource)
+			}
+			return base.GetResource(gvr, ns, name)
+		},
+		ListFunc: func(gvr schema.GroupVersionResource, ns, sel, fs string) ([]unstructured.Unstructured, error) {
+			if gvr.Resource == "priorityclasses" || gvr.Resource == "localqueues" {
+				wait4(gvr.Resource)
+			}
+			return base.ListResources(gvr, ns, sel, fs)
+		},
+	}
+
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.Namespace = "default"
+	orc.client.KubeClient = kc
+	job := &orchestrator.JobDefinition{
+		ClusterName:       "test-cluster",
+		ClusterLocation:   "us-central1",
+		ProjectID:         "test-project",
+		PriorityClassName: "high",
+	}
+	lqPref, err := orc.validateClusterStateWithPrefetch(job, true)
+	if err != nil {
+		t.Fatalf("validateClusterStateWithPrefetch() err = %v", err)
+	}
+	if err := orc.configureClusterEnvironmentWithPrefetch(job, lqPref); err != nil {
+		t.Fatalf("configureClusterEnvironmentWithPrefetch() err = %v", err)
+	}
+	if job.KueueQueueName != "default" || kc.ListCounts["localqueues"] != 1 || kc.ListCounts["priorityclasses"] != 1 || kc.GetCounts["namespaces"] != 1 {
+		t.Errorf("queue=%q counts lq=%d pc=%d ns=%d", job.KueueQueueName, kc.ListCounts["localqueues"], kc.ListCounts["priorityclasses"], kc.GetCounts["namespaces"])
+	}
+}
+
+func TestValidateClusterStateWithPrefetch_ExplicitQueueAndSyntax(t *testing.T) {
+	kc := testHealthyAddonsKubeClient("default")
+	kc.GetCounts = map[string]int{}
+	kc.Objects["localqueues"] = []unstructured.Unstructured{
+		{Object: map[string]any{
+			"metadata": map[string]any{"name": "team-q", "namespace": "default"},
+			"spec":     map[string]any{"clusterQueue": "team-cq"},
+		}},
+	}
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.Namespace = "default"
+	orc.client.KubeClient = kc
+
+	job := &orchestrator.JobDefinition{
+		ClusterName:     "test-cluster",
+		ClusterLocation: "us-central1",
+		ProjectID:       "test-project",
+		KueueQueueName:  "namespaces/default/localQueues/team-q",
+	}
+	lqPref, err := orc.validateClusterStateWithPrefetch(job, true)
+	if err != nil {
+		t.Fatalf("validateClusterStateWithPrefetch(explicit) err = %v", err)
+	}
+	if err := orc.configureClusterEnvironmentWithPrefetch(job, lqPref); err != nil {
+		t.Fatalf("configureClusterEnvironmentWithPrefetch(explicit) err = %v", err)
+	}
+	if job.KueueQueueName != "team-q" || kc.GetCounts["localqueues"] != 1 {
+		t.Errorf("queue=%q lqGets=%d, want team-q and 1", job.KueueQueueName, kc.GetCounts["localqueues"])
+	}
+
+	badJob := &orchestrator.JobDefinition{ClusterName: "test-cluster", KueueQueueName: "Bad_Queue"}
+	orc.client.Addons = k8s.AddonPlan{Resolved: true, JobSetEnabled: true, KueueEnabled: true}
+	badPref, err := orc.validateClusterStateWithPrefetch(badJob, true)
+	if err != nil || badPref.checked {
+		t.Fatalf("bad queue prefetch = (%+v, %v), want unchecked+nil", badPref, err)
+	}
+	if err := orc.configureClusterEnvironmentWithPrefetch(badJob, badPref); err == nil || !strings.Contains(err.Error(), "invalid queue name") {
+		t.Errorf("configureClusterEnvironmentWithPrefetch(bad queue) err = %v, want invalid queue name", err)
+	}
+}
+
+func TestValidateClusterStateWithPrefetch_NamespacePrecedenceAndDisableKueue(t *testing.T) {
+	kc := testHealthyAddonsKubeClient("default")
+	kc.Objects["namespaces"] = nil
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.Namespace = "missing-ns"
+	orc.client.KubeClient = kc
+	snap, restore := logging.CaptureForTesting(t)
+	defer restore()
+
+	_, err := orc.validateClusterStateWithPrefetch(&orchestrator.JobDefinition{
+		ClusterName:       "test-cluster",
+		PriorityClassName: "nonexistent-pc",
+	}, true)
+	infoOut, _ := snap()
+	if err == nil || !strings.Contains(err.Error(), `target namespace "missing-ns" does not exist`) || strings.Contains(infoOut, "Kueue CRD found") {
+		t.Fatalf("missing ns err=%v logs=%q", err, infoOut)
+	}
+
+	kc2 := testHealthyAddonsKubeClient("default")
+	kc2.ListCounts = map[string]int{}
+	orc2 := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc2.client.Namespace = "default"
+	orc2.client.KubeClient = kc2
+	orc2.client.Connectivity = &k8s.ConnectivityChecker{
+		Getenv: func(k string) string {
+			if k == k8s.DisableKueueEnvVar {
+				return "1"
+			}
+			return ""
+		},
+	}
+	lqPref, err := orc2.validateClusterStateWithPrefetch(&orchestrator.JobDefinition{ClusterName: "test-cluster"}, true)
+	if err != nil || lqPref.checked || kc2.ListCounts["localqueues"] != 0 {
+		t.Fatalf("disable-kueue prefetch = (%+v, %v) lqLists=%d, want unchecked and 0", lqPref, err, kc2.ListCounts["localqueues"])
+	}
+
+	boom := errors.New("lq forbidden")
+	errOrc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	errOrc.client.Namespace = "default"
+	errOrc.client.Addons = k8s.AddonPlan{Resolved: true, JobSetEnabled: true, KueueEnabled: true}
+	if err := errOrc.configureClusterEnvironmentWithPrefetch(
+		&orchestrator.JobDefinition{ClusterName: "test-cluster", KueueQueueName: "team-q"},
+		localQueuePrefetch{checked: true, explicit: true, name: "team-q", err: boom},
+	); !errors.Is(err, boom) {
+		t.Fatalf("configureClusterEnvironmentWithPrefetch(explicit err) = %v, want wrapped %v", err, boom)
+	}
+}
+
+func TestValidateClusterStateWithPrefetch_ResolvedKueueDisabledAndMutationInvalidation(t *testing.T) {
+	kc := testHealthyAddonsKubeClient("default")
+	kc.ListCounts = map[string]int{}
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.Namespace = "default"
+	orc.client.KubeClient = kc
+	orc.client.Addons = k8s.AddonPlan{Resolved: true, JobSetEnabled: true, KueueEnabled: false}
+
+	lqPref, err := orc.validateClusterStateWithPrefetch(&orchestrator.JobDefinition{ClusterName: "test-cluster"}, true)
+	if err != nil || lqPref.checked || kc.ListCounts["localqueues"] != 0 {
+		t.Fatalf("resolved KueueEnabled=false prefetch = (%+v, %v) lqLists=%d, want unchecked and 0", lqPref, err, kc.ListCounts["localqueues"])
+	}
+
+	// When Kueue is missing offline, Kueue is resolved disabled and ClearQueueIfKueueDisabled clears the queue.
+	installKC := testHealthyAddonsKubeClient("default")
+	installKC.Objects["customresourcedefinitions"] = []unstructured.Unstructured{testCRDObject("jobsets.jobset.x-k8s.io")}
+	installKC.Objects["deployments"] = nil
+	installKC.Objects["localqueues"] = []unstructured.Unstructured{
+		{Object: map[string]any{"metadata": map[string]any{"name": "stale-q", "namespace": "default"}}},
+	}
+	mutatedOrc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	mutatedOrc.client.Namespace = "default"
+	mutatedOrc.client.KubeClient = installKC
+	mutatedOrc.client.Connectivity = &k8s.ConnectivityChecker{
+		Getenv: func(string) string { return "" },
+		Probe:  func(context.Context) bool { return false },
+	}
+	// Offline with missing add-ons -> no mutation, Kueue disabled, ClearQueueIfKueueDisabled handles queue.
+	job := &orchestrator.JobDefinition{ClusterName: "test-cluster", KueueQueueName: "stale-q"}
+	lqOffline, err := mutatedOrc.validateClusterStateWithPrefetch(job, true)
+	if err != nil || mutatedOrc.client.KueueEnabled() {
+		t.Fatalf("offline missing addons = (%+v, %v) kueueEnabled=%v", lqOffline, err, mutatedOrc.client.KueueEnabled())
+	}
+	if err := mutatedOrc.configureClusterEnvironmentWithPrefetch(job, lqOffline); err != nil || job.KueueQueueName != "" {
+		t.Fatalf("configureClusterEnvironmentWithPrefetch(offline disabled) err=%v queue=%q", err, job.KueueQueueName)
+	}
+}
+
+func TestValidateClusterStateWithPrefetch_InvalidatesLocalQueueAfterAddonMutation(t *testing.T) {
+	t.Cleanup(func() { shell.SetDefaultAirGapped(false) })
+	shell.SetDefaultAirGapped(false)
+
+	orc, _ := makeInstallReadyAddonOrchestrator(t, testAddonInstalled, testAddonMissing)
+	orc.client.Namespace = "default"
+	orc.client.IsInteractiveFunc = func() bool { return false }
+	orc.client.Connectivity = &k8s.ConnectivityChecker{
+		Getenv: func(string) string { return "" },
+		Probe:  func(context.Context) bool { return true },
+	}
+	kc := orc.client.KubeClient.(*k8stest.MockKubeClient)
+	kc.ListCounts = map[string]int{}
+	// Simulate pre-install 404 for LocalQueues; after Kueue install creates default queue,
+	// validateClusterStateWithPrefetch must invalidate pref.lq so configureClusterEnvironment
+	// queries fresh post-install LocalQueues instead of reusing the stale pre-install 404.
+	kc.ListErrs = map[string]error{
+		"localqueues": apierrors.NewNotFound(schema.GroupResource{Group: k8s.KueueAPIGroup, Resource: "localqueues"}, ""),
+	}
+
+	job := &orchestrator.JobDefinition{ClusterName: "test-cluster"}
+	lqPref, err := orc.validateClusterStateWithPrefetch(job, true)
+	if err != nil {
+		t.Fatalf("validateClusterStateWithPrefetch(kueue install) err = %v", err)
+	}
+	if !orc.client.KueueEnabled() {
+		t.Fatalf("expected KueueEnabled=true after auto-install")
+	}
+	if lqPref.checked {
+		t.Errorf("prefetched LocalQueue must be invalidated when add-ons mutate, got %+v", lqPref)
+	}
+
+	// Post-install cluster now has the default LocalQueue; configureClusterEnvironment must re-query it.
+	delete(kc.ListErrs, "localqueues")
+	kc.Objects["localqueues"] = []unstructured.Unstructured{
+		{Object: map[string]any{
+			"metadata": map[string]any{"name": "default", "namespace": "default"},
+			"spec":     map[string]any{"clusterQueue": "default"},
+		}},
+	}
+	preLists := kc.ListCounts["localqueues"]
+	if err := orc.configureClusterEnvironmentWithPrefetch(job, lqPref); err != nil {
+		t.Fatalf("configureClusterEnvironmentWithPrefetch(post-install) err = %v", err)
+	}
+	if job.KueueQueueName != "default" || kc.ListCounts["localqueues"] <= preLists {
+		t.Errorf("queue=%q localqueue lists=%d (before=%d), want default with fresh post-install query", job.KueueQueueName, kc.ListCounts["localqueues"], preLists)
 	}
 }

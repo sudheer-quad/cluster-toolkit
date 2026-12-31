@@ -37,6 +37,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -617,9 +618,9 @@ func TestCheckAndInstallJobSetCRD_PartialInstallNeverModifies(t *testing.T) {
 		want               []string
 	}{
 		{name: "CRD without webhook Service", crd: kubePresent, service: kubeAbsent, endpoints: []kubeListResult{kubeEmptyEP}, wantKubeReads: 3, want: crdOnly},
-		{name: "unreadable CRD and missing Service", crd: kubeForbidden, service: kubeAbsent, wantKubeReads: 2, wantAPIGroupProbes: 1, want: crdOnly},
-		{name: "webhook Service without CRD", crd: kubeAbsent, service: kubePresent, wantKubeReads: 2, want: serviceOnly},
-		{name: "missing CRD and unreadable Service", crd: kubeAbsent, service: kubeForbidden, wantKubeReads: 2, wantAPIGroupProbes: 1, want: serviceOnly},
+		{name: "unreadable CRD and missing Service", crd: kubeForbidden, service: kubeAbsent, endpoints: []kubeListResult{kubeEmptyEP}, wantKubeReads: 3, wantAPIGroupProbes: 1, want: crdOnly},
+		{name: "webhook Service without CRD", crd: kubeAbsent, service: kubePresent, endpoints: []kubeListResult{kubeEmptyEP}, wantKubeReads: 3, want: serviceOnly},
+		{name: "missing CRD and unreadable Service", crd: kubeAbsent, service: kubeForbidden, endpoints: []kubeListResult{kubeEmptyEP}, wantKubeReads: 3, wantAPIGroupProbes: 1, want: serviceOnly},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -687,7 +688,7 @@ func freshJobSetKubeState() *jobSetKubeState {
 	return &jobSetKubeState{
 		crd:       kubeAbsent,
 		service:   kubeAbsent,
-		endpoints: []kubeListResult{kubeReadyEP},
+		endpoints: []kubeListResult{kubeEmptyEP, kubeReadyEP},
 	}
 }
 
@@ -827,7 +828,7 @@ func TestCheckAndInstallJobSetCRD_FreshInstallFailureHints(t *testing.T) {
 		{
 			name: "webhook never becomes ready",
 			setup: func(t *testing.T, orc *Client, state *jobSetKubeState, responses map[string][]shell.CommandResult) {
-				state.endpoints = slices.Repeat([]kubeListResult{kubeNotReadyEP}, jobSetWebhookPollAttempts)
+				state.endpoints = append([]kubeListResult{kubeEmptyEP}, slices.Repeat([]kubeListResult{kubeNotReadyEP}, jobSetWebhookPollAttempts)...)
 				responses[jobSetSelectorCmd] = []shell.CommandResult{legacySelector}
 				responses[jobSetPodsCmd] = []shell.CommandResult{noPods}
 			},
@@ -2518,4 +2519,226 @@ func TestCheckJobSetInstallPermissions_VerificationErrorFailsFast(t *testing.T) 
 		}
 		assertContainsAll(t, err.Error(), []string{"failed to verify RBAC permissions to install JobSet"}, []string{"missing RBAC permissions"})
 	})
+}
+
+func waitBarrier(t *testing.T, arrived chan struct{}, release chan struct{}, count int, label string) {
+	t.Helper()
+	arrived <- struct{}{}
+	select {
+	case <-release:
+	case <-time.After(2 * time.Second):
+		t.Errorf("%s did not reach %d-way concurrency barrier", label, count)
+	}
+}
+
+func startBarrierController(arrived chan struct{}, release chan struct{}, count int) {
+	go func() {
+		for range count {
+			<-arrived
+		}
+		close(release)
+	}()
+}
+
+func TestClassifyJobSetRaw_ConcurrentCRDAndEndpointSlice(t *testing.T) {
+	t.Parallel()
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	startBarrierController(arrived, release, 2)
+
+	kc := &k8stest.MockKubeClient{
+		GetCounts:  map[string]int{},
+		ListCounts: map[string]int{},
+		GetFunc: func(gvr schema.GroupVersionResource, _, name string) (*unstructured.Unstructured, error) {
+			if gvr == CRDGVR && name == jobSetCRDName {
+				waitBarrier(t, arrived, release, 2, "classifyJobSetRaw CRD")
+				obj := testCRDObject(jobSetCRDName)
+				return &obj, nil
+			}
+			return nil, apierrors.NewNotFound(gvr.GroupResource(), name)
+		},
+		ListFunc: func(gvr schema.GroupVersionResource, ns, _, _ string) ([]unstructured.Unstructured, error) {
+			if gvr == EndpointSliceGVR && ns == jobSetNamespace {
+				waitBarrier(t, arrived, release, 2, "classifyJobSetRaw EndpointSlice")
+				return []unstructured.Unstructured{testEndpointSliceObject(jobSetNamespace, jobSetWebhookServiceName, true, "10.0.0.1")}, nil
+			}
+			return nil, nil
+		},
+	}
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	raw, err := c.classifyJobSetRaw(kc)
+	if err != nil {
+		t.Fatalf("classifyJobSetRaw() err = %v", err)
+	}
+	probe := c.finalizeJobSetProbe(raw)
+	if probe.state != addonStateInstalled || !probe.checkedEP || !probe.epReady {
+		t.Fatalf("finalizeJobSetProbe() = %+v, want installed+ready", probe)
+	}
+	if kc.GetCounts["services"] != 0 || kc.ListCounts["endpointslices"] != 1 {
+		t.Errorf("counts services=%d endpointslices=%d, want 0 and 1", kc.GetCounts["services"], kc.ListCounts["endpointslices"])
+	}
+}
+
+func TestClassifyKueueRaw_ConcurrentReadsAndWebhookReuse(t *testing.T) {
+	t.Parallel()
+	arrived := make(chan struct{}, 3)
+	release := make(chan struct{})
+	startBarrierController(arrived, release, 3)
+
+	kc := &k8stest.MockKubeClient{
+		GetCounts:  map[string]int{},
+		ListCounts: map[string]int{},
+		GetFunc: func(gvr schema.GroupVersionResource, ns, name string) (*unstructured.Unstructured, error) {
+			switch {
+			case gvr == CRDGVR && name == KueueCRDName:
+				waitBarrier(t, arrived, release, 3, "classifyKueueRaw CRD")
+				obj := testCRDObject(KueueCRDName)
+				return &obj, nil
+			case gvr == DeploymentGVR && ns == kueueNamespace && name == kueueControllerDeployment:
+				waitBarrier(t, arrived, release, 3, "classifyKueueRaw Deployment")
+				obj := testKueueDeploymentObject(DefaultKueueVersion, 1, 1)
+				return &obj, nil
+			}
+			return nil, apierrors.NewNotFound(gvr.GroupResource(), name)
+		},
+		ListFunc: func(gvr schema.GroupVersionResource, ns, _, _ string) ([]unstructured.Unstructured, error) {
+			if gvr == EndpointSliceGVR && ns == kueueNamespace {
+				waitBarrier(t, arrived, release, 3, "classifyKueueRaw EndpointSlice")
+				return []unstructured.Unstructured{testEndpointSliceObject(kueueNamespace, kueueWebhookService, true, "10.0.0.2")}, nil
+			}
+			return nil, nil
+		},
+	}
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	c.KubeClient = kc
+	raw, err := c.classifyKueueRaw(kc)
+	if err != nil {
+		t.Fatalf("classifyKueueRaw() err = %v", err)
+	}
+	probe := c.finalizeKueueProbe(raw, AddonPolicy{UpgradeOutdatedKueue: true})
+	if err := c.verifyKueueWebhookReady(probe); err != nil {
+		t.Fatalf("verifyKueueWebhookReady() err = %v", err)
+	}
+	if kc.ListCounts["endpointslices"] != 1 {
+		t.Errorf("endpointslices list count = %d, want 1 (reused from classifyKueueRaw)", kc.ListCounts["endpointslices"])
+	}
+}
+
+func TestVerifyKueueWebhookFromProbe_UnrolledAndEdgeCases(t *testing.T) {
+	rolloutCalls := 0
+	mockExec := &k8stest.FuncExecutor{
+		ExecuteFunc: func(name string, args ...string) shell.CommandResult {
+			if strings.Contains(name+" "+strings.Join(args, " "), "kubectl rollout status") {
+				rolloutCalls++
+			}
+			return shell.CommandResult{ExitCode: 0}
+		},
+	}
+	kc := &k8stest.MockKubeClient{
+		ListCounts: map[string]int{},
+		Objects: map[string][]unstructured.Unstructured{
+			"endpointslices": {testEndpointSliceObject(kueueNamespace, kueueWebhookService, true, "10.0.0.9")},
+		},
+	}
+	c := newMockedTestClient(mockExec)
+	c.KubeClient = kc
+	depObj := testKueueDeploymentObject(DefaultKueueVersion, 1, 0)
+	dep, err := DecodeUnstructured[appsv1.Deployment](&depObj)
+	if err != nil {
+		t.Fatalf("DecodeUnstructured() err = %v", err)
+	}
+	probe := kueueAddonProbe{state: addonStateInstalled, crdExists: true, dep: dep, epReady: true, checkedEP: true}
+	if err := c.verifyKueueWebhookReady(probe); err != nil {
+		t.Fatalf("verifyKueueWebhookReady(unrolled) err = %v", err)
+	}
+	if rolloutCalls != 1 || kc.ListCounts["endpointslices"] != 1 {
+		t.Errorf("rolloutCalls=%d endpointReads=%d, want 1 and 1", rolloutCalls, kc.ListCounts["endpointslices"])
+	}
+}
+
+func TestWaitForKueueEndpointsFromProbe_AuthForbiddenAndPoll(t *testing.T) {
+	unauth := apierrors.NewUnauthorized("expired")
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	c.KubeClient = &k8stest.MockKubeClient{ListCounts: map[string]int{}}
+	if err := c.waitForKueueEndpointsFromProbe(kueueAddonProbe{checkedEP: true, epErr: unauth}); !errors.Is(err, unauth) {
+		t.Fatalf("waitForKueueEndpointsFromProbe(401) = %v, want %v", err, unauth)
+	}
+	snap, restore := logging.CaptureForTesting(t)
+	defer restore()
+	if err := c.waitForKueueEndpointsFromProbe(kueueAddonProbe{checkedEP: true, epReady: true, epForbidden: true}); err != nil {
+		t.Fatalf("waitForKueueEndpointsFromProbe(403) = %v", err)
+	}
+	if _, warnOut := snap(); !strings.Contains(warnOut, "403 Forbidden") {
+		t.Errorf("expected 403 warning, got %q", warnOut)
+	}
+
+	kcPoll := &k8stest.MockKubeClient{
+		ListCounts: map[string]int{},
+		Objects: map[string][]unstructured.Unstructured{
+			"endpointslices": {testEndpointSliceObject(kueueNamespace, kueueWebhookService, true, "10.0.0.5")},
+		},
+	}
+	c.KubeClient = kcPoll
+	sleeps := 0
+	c.SleepFunc = func(time.Duration) { sleeps++ }
+	if err := c.waitForKueueEndpointsFromProbe(kueueAddonProbe{checkedEP: true, epReady: false}); err != nil {
+		t.Fatalf("waitForKueueEndpointsFromProbe(not-ready) = %v", err)
+	}
+	if sleeps != 1 || kcPoll.ListCounts["endpointslices"] != 1 {
+		t.Errorf("sleeps=%d reads=%d, want 1 and 1", sleeps, kcPoll.ListCounts["endpointslices"])
+	}
+}
+
+func TestEnsureJobSetProbeReady_PreProbedAuthError(t *testing.T) {
+	t.Parallel()
+	unauth := apierrors.NewUnauthorized("expired")
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	if err := c.ensureJobSetProbeReady(jobSetAddonProbe{state: addonStateInstalled, checkedEP: true, epErr: unauth}); !errors.Is(err, unauth) {
+		t.Fatalf("ensureJobSetProbeReady(401) = %v, want %v", err, unauth)
+	}
+}
+
+func TestProbeAddonsRawAndPlanClusterAddonsFromRaw(t *testing.T) {
+	t.Parallel()
+	kc := &k8stest.MockKubeClient{
+		GetCounts:  map[string]int{},
+		ListCounts: map[string]int{},
+		Objects: map[string][]unstructured.Unstructured{
+			"customresourcedefinitions": {testCRDObject(jobSetCRDName), testCRDObject(KueueCRDName)},
+			"deployments":               {testKueueDeploymentObject(DefaultKueueVersion, 1, 1)},
+			"endpointslices": {
+				testEndpointSliceObject(jobSetNamespace, jobSetWebhookServiceName, true, "10.0.0.1"),
+				testEndpointSliceObject(kueueNamespace, kueueWebhookService, true, "10.0.0.2"),
+			},
+		},
+	}
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	c.KubeClient = kc
+	raw := c.ProbeAddonsRaw(kc)
+	dec, err := c.PlanClusterAddonsFromRaw(&orchestrator.JobDefinition{}, false, AddonPolicy{UpgradeOutdatedKueue: true}, raw)
+	if err != nil || !dec.Plan.JobSetEnabled || !dec.Plan.KueueEnabled || dec.HasActions() {
+		t.Fatalf("PlanClusterAddonsFromRaw(healthy) = (%+v, %v)", dec, err)
+	}
+	if kc.ListCounts["endpointslices"] != 2 {
+		t.Errorf("endpointslices list count = %d, want 2", kc.ListCounts["endpointslices"])
+	}
+
+	// Unprobed raw falls back to PlanClusterAddons; both-disabled skips K8s calls.
+	if decFallback, err := c.PlanClusterAddonsFromRaw(&orchestrator.JobDefinition{}, true, AddonPolicy{}, AddonRawProbe{}); err != nil || !decFallback.Plan.JobSetEnabled {
+		t.Fatalf("PlanClusterAddonsFromRaw(unprobed) = (%+v, %v)", decFallback, err)
+	}
+	disabledClient := newTestClient(func(o *Client) {
+		o.Connectivity = &ConnectivityChecker{
+			Getenv: func(k string) string {
+				if k == DisableJobSetEnvVar || k == DisableKueueEnvVar {
+					return "1"
+				}
+				return ""
+			},
+		}
+	})
+	disabledRaw := disabledClient.ProbeAddonsRaw(&k8stest.MockKubeClient{GetErr: errors.New("must not be called")})
+	if decDis, err := disabledClient.PlanClusterAddonsFromRaw(&orchestrator.JobDefinition{}, false, AddonPolicy{}, disabledRaw); err != nil || decDis.Plan.JobSetEnabled || decDis.Plan.KueueEnabled {
+		t.Fatalf("PlanClusterAddonsFromRaw(both disabled) = (%+v, %v)", decDis, err)
+	}
 }
