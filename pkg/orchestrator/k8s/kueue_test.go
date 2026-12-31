@@ -1002,12 +1002,12 @@ func TestParseKueueQueueName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseKueueQueueName(tt.input)
+			got, err := ParseKueueQueueName(tt.input)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("parseKueueQueueName(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				t.Fatalf("ParseKueueQueueName(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 			if got != tt.wantQueue {
-				t.Errorf("parseKueueQueueName(%q) = %q, want %q", tt.input, got, tt.wantQueue)
+				t.Errorf("ParseKueueQueueName(%q) = %q, want %q", tt.input, got, tt.wantQueue)
 			}
 		})
 	}
@@ -2626,5 +2626,36 @@ func TestProbeKueueWebhookReadiness_SkipsFinalSleep(t *testing.T) {
 		if d != 30*time.Second {
 			t.Errorf("probeKueueWebhookReadiness() timeout[%d] = %v, want 30s", i, d)
 		}
+	}
+}
+
+func TestParseKueueQueueNameAndCheckLocalQueueExistsWithClient(t *testing.T) {
+	t.Parallel()
+	if got, err := ParseKueueQueueName("namespaces/ml/localQueues/team-q"); err != nil || got != "team-q" {
+		t.Fatalf("ParseKueueQueueName(path) = (%q, %v), want (team-q, nil)", got, err)
+	}
+	if _, err := ParseKueueQueueName("Bad_Name"); err == nil {
+		t.Fatalf("ParseKueueQueueName(Bad_Name) = nil, want error")
+	}
+
+	c := newMockedTestClient(k8stest.NewMockExecutor(nil))
+	kc := &k8stest.MockKubeClient{
+		Objects: map[string][]unstructured.Unstructured{
+			"localqueues": {{Object: map[string]any{
+				"metadata": map[string]any{"name": "team-q", "namespace": "ml"},
+				"spec":     map[string]any{"clusterQueue": "team-cq"},
+			}}},
+		},
+	}
+	if exists, err := c.CheckLocalQueueExistsWithClient(kc, "team-q", "ml"); err != nil || !exists {
+		t.Fatalf("CheckLocalQueueExistsWithClient(present) = (%v, %v), want (true, nil)", exists, err)
+	}
+	if exists, err := c.CheckLocalQueueExistsWithClient(kc, "missing-q", "ml"); err != nil || exists {
+		t.Fatalf("CheckLocalQueueExistsWithClient(missing) = (%v, %v), want (false, nil)", exists, err)
+	}
+	boom := errors.New("forbidden")
+	kcErr := &k8stest.MockKubeClient{GetErrs: map[string]error{"localqueues": boom}}
+	if _, err := c.CheckLocalQueueExistsWithClient(kcErr, "team-q", "ml"); !errors.Is(err, boom) {
+		t.Fatalf("CheckLocalQueueExistsWithClient(err) = %v, want wrapped %v", err, boom)
 	}
 }

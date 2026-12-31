@@ -2265,3 +2265,214 @@ func TestConfigureKubectl_InventoryAndDynClientLifecycle(t *testing.T) {
 		assertConfigureClearedState(t, fmt.Sprintf("ConfigureKubectl(managed=%v)", managed), orc, dyn, !managed)
 	}
 }
+
+func testDNSClusterPayloadJSON() []byte {
+	return []byte(`{
+		"name": "` + testCluster + `",
+		"location": "` + testLocation + `",
+		"endpoint": "` + testDNSHost + `",
+		"locations": ["us-central1-a"],
+		"controlPlaneEndpointsConfig": {
+			"ipEndpointsConfig": {"enabled": false},
+			"dnsEndpointConfig": {"allowExternalTraffic": true, "endpoint": "` + testDNSHost + `"}
+		}
+	}`)
+}
+
+func waitConcurrentPair(t *testing.T, arrived chan struct{}, release chan struct{}, label string) {
+	t.Helper()
+	arrived <- struct{}{}
+	select {
+	case <-release:
+	case <-time.After(2 * time.Second):
+		t.Errorf("%s did not overlap concurrently", label)
+	}
+}
+
+func TestInitialize_OverlapsDescribeAndProbeContext(t *testing.T) {
+	t.Parallel()
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	go func() {
+		<-arrived
+		<-arrived
+		close(release)
+	}()
+
+	var probeCalls atomic.Int32
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext))
+	orc.clusterDescriber = fakeClusterDescriber{
+		fn: func(context.Context, string, string, string) ([]byte, error) {
+			waitConcurrentPair(t, arrived, release, "clusters.get")
+			return testDNSClusterPayloadJSON(), nil
+		},
+	}
+	orc.client.ContextProber = func(ctx string) (k8s.ProbeOutcome, string) {
+		if probeCalls.Add(1) == 1 {
+			waitConcurrentPair(t, arrived, release, "ProbeContext")
+		}
+		if ctx != k8stest.TestContext {
+			t.Errorf("ProbeContext(%q), want %q", ctx, k8stest.TestContext)
+		}
+		return k8s.ProbeOK, ""
+	}
+
+	loc, err := orc.Initialize(testCluster, testLocation, testProject)
+	if err != nil || loc != testLocation {
+		t.Fatalf("Initialize() = (%q, %v), want (%q, nil)", loc, err, testLocation)
+	}
+	if err := orc.configureKubectl(testCluster, loc, testProject); err != nil {
+		t.Fatalf("configureKubectl() err = %v", err)
+	}
+	if probeCalls.Load() != 1 || orc.client.KubeContext != k8stest.TestContext {
+		t.Errorf("probeCalls=%d KubeContext=%q, want 1 and %q", probeCalls.Load(), orc.client.KubeContext, k8stest.TestContext)
+	}
+	// One-shot consumption: a second configureKubectl must re-probe.
+	if err := orc.configureKubectl(testCluster, loc, testProject); err != nil {
+		t.Fatalf("second configureKubectl() err = %v", err)
+	}
+	if probeCalls.Load() != 2 {
+		t.Errorf("ProbeContext calls after second configureKubectl = %d, want 2", probeCalls.Load())
+	}
+}
+
+func TestInitialize_ClearsPreProbedOnErrorAndMismatch(t *testing.T) {
+	t.Parallel()
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext))
+	orc.clusterDescriber = fakeClusterDescriber{
+		fn: func(context.Context, string, string, string) ([]byte, error) {
+			return nil, errors.New("container api unavailable")
+		},
+	}
+	if _, err := orc.Initialize(testCluster, testLocation, testProject); err == nil || orc.preProbed.valid {
+		t.Fatalf("Initialize(describe error) = %v, preProbed=%v", err, orc.preProbed.valid)
+	}
+
+	orc.clusterDescriber = fakeClusterDescriber{
+		fn: func(context.Context, string, string, string) ([]byte, error) {
+			return []byte("{not-json"), nil
+		},
+	}
+	if _, err := orc.Initialize(testCluster, testLocation, testProject); err == nil || orc.preProbed.valid {
+		t.Fatalf("Initialize(bad json) = %v, preProbed=%v", err, orc.preProbed.valid)
+	}
+
+	orc.clusterDescriber = fakeClusterDescriber{
+		fn: func(context.Context, string, string, string) ([]byte, error) {
+			return testDNSClusterPayloadJSON(), nil
+		},
+	}
+	if _, err := orc.Initialize(testCluster, testLocation, testProject); err != nil || !orc.preProbed.valid {
+		t.Fatalf("Initialize(valid) err = %v, preProbed=%v", err, orc.preProbed.valid)
+	}
+	orc.clearClusterStateIfMismatched("other-cluster", testLocation, testProject)
+	if orc.preProbed.valid {
+		t.Errorf("clearClusterStateIfMismatched must clear preProbed")
+	}
+}
+
+func TestInitialize_SpeculativeProbeGuards(t *testing.T) {
+	t.Parallel()
+	insecureCfg := k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext)
+	insecureCfg.Clusters[k8stest.TestContext].InsecureSkipTLSVerify = true
+	cases := []struct {
+		name       string
+		location   string
+		refreshEnv string
+		cfg        *clientcmdapi.Config
+	}{
+		{"refresh_env", testLocation, "1", k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext)},
+		{"empty_location", "", "", k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext)},
+		{"missing_context", testLocation, "", clientcmdapi.NewConfig()},
+		{"insecure_tls", testLocation, "", insecureCfg},
+		{"non_https_server", testLocation, "", k8stest.KubeconfigWith("http://"+testDNSHost, nil, gkeExec(), k8stest.TestContext)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probeCalls atomic.Int32
+			orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+			orc.client.KubeconfigLoader = k8stest.StaticLoader(tc.cfg)
+			orc.client.Connectivity = &k8s.ConnectivityChecker{
+				Getenv: func(k string) string {
+					if k == refreshCredentialsEnv {
+						return tc.refreshEnv
+					}
+					return ""
+				},
+			}
+			orc.clusterDescriber = fakeClusterDescriber{
+				fn: func(context.Context, string, string, string) ([]byte, error) { return testDNSClusterPayloadJSON(), nil },
+			}
+			orc.client.ContextProber = func(string) (k8s.ProbeOutcome, string) {
+				probeCalls.Add(1)
+				return k8s.ProbeOK, ""
+			}
+			if _, err := orc.Initialize(testCluster, tc.location, testProject); err != nil {
+				t.Fatalf("Initialize() err = %v", err)
+			}
+			if probeCalls.Load() != 0 {
+				t.Errorf("ProbeContext calls = %d, want 0", probeCalls.Load())
+			}
+		})
+	}
+}
+
+func TestInitialize_SpeculativeProbeFallbacks(t *testing.T) {
+	t.Parallel()
+	zonalCtx := gkeContextName(testProject, "us-central1-a", testCluster)
+	zonalCfg := clientcmdapi.NewConfig()
+	zonalCfg.Clusters[zonalCtx] = &clientcmdapi.Cluster{Server: "https://" + testDNSHost}
+	zonalCfg.AuthInfos[zonalCtx] = &clientcmdapi.AuthInfo{Exec: gkeExec()}
+	zonalCfg.Contexts[zonalCtx] = &clientcmdapi.Context{Cluster: zonalCtx, AuthInfo: zonalCtx}
+	exec := k8stest.NewExactExecutor(map[string][]shell.CommandResult{
+		getCredsDNS: {{ExitCode: 0}},
+	})
+	var fallbackProbeCalls atomic.Int32
+	orc := newTestGKEOrchestrator(exec)
+	orc.client.KubeconfigLoader = k8stest.StaticLoader(zonalCfg)
+	orc.clusterDescriber = fakeClusterDescriber{
+		fn: func(_ context.Context, _, loc, _ string) ([]byte, error) {
+			if loc == "us-central1-a" {
+				return nil, &gkeAPIStatusError{StatusCode: http.StatusNotFound, Message: "not found"}
+			}
+			return testDNSClusterPayloadJSON(), nil
+		},
+	}
+	orc.client.ContextProber = func(string) (k8s.ProbeOutcome, string) {
+		fallbackProbeCalls.Add(1)
+		return k8s.ProbeOK, ""
+	}
+	loc, err := orc.Initialize(testCluster, "us-central1-a", testProject)
+	if err != nil || loc != testLocation || orc.preProbed.valid {
+		t.Fatalf("Initialize(regional fallback) = (%q, %v) preProbed=%v", loc, err, orc.preProbed.valid)
+	}
+	if err := orc.configureKubectl(testCluster, loc, testProject); err != nil || exec.Count(getCredsDNS) != 1 || fallbackProbeCalls.Load() != 2 {
+		t.Fatalf("configureKubectl(regional fallback) err=%v getCreds=%d probes=%d", err, exec.Count(getCredsDNS), fallbackProbeCalls.Load())
+	}
+
+	staleExec := k8stest.NewExactExecutor(map[string][]shell.CommandResult{
+		getCredsDNS: {{ExitCode: 0}},
+		setNSCmd:    {{ExitCode: 0}},
+	})
+	var probeCalls atomic.Int32
+	staleOrc := newTestGKEOrchestrator(staleExec)
+	staleOrc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://stale-host.invalid", nil, gkeExec(), k8stest.TestContext))
+	staleOrc.clusterDescriber = fakeClusterDescriber{
+		fn: func(context.Context, string, string, string) ([]byte, error) { return testDNSClusterPayloadJSON(), nil },
+	}
+	staleOrc.client.ContextProber = func(string) (k8s.ProbeOutcome, string) {
+		probeCalls.Add(1)
+		return k8s.ProbeOK, ""
+	}
+	if _, err := staleOrc.Initialize(testCluster, testLocation, testProject); err != nil {
+		t.Fatalf("Initialize(stale) err = %v", err)
+	}
+	if err := staleOrc.configureKubectl(testCluster, testLocation, testProject); err != nil {
+		t.Fatalf("configureKubectl(stale) err = %v", err)
+	}
+	if staleExec.Count(getCredsDNS) != 1 || probeCalls.Load() != 2 {
+		t.Errorf("stale server URL: getCreds=%d probes=%d, want 1 and 2", staleExec.Count(getCredsDNS), probeCalls.Load())
+	}
+}

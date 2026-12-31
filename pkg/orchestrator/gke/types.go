@@ -90,6 +90,46 @@ type resourcePolicyCacheEntry struct {
 	err    error
 }
 
+// preProbedContext holds a speculative ProbeContext outcome launched concurrently with
+// clusters.get in Initialize, consumed once by configureKubectl after static endpoint/CA validation.
+type preProbedContext struct {
+	contextName string
+	outcome     k8s.ProbeOutcome
+	stderr      string
+	valid       bool
+}
+
+// localQueuePrefetch holds a read-only LocalQueue list or existence lookup started in parallel
+// with cluster validation reads and consumed sequentially by configureClusterEnvironment.
+type localQueuePrefetch struct {
+	checked  bool
+	explicit bool
+	name     string
+	queues   []string
+	exists   bool
+	err      error
+}
+
+// clusterEnvPrefetch holds the local results of concurrent read-only K8s validation queries
+// evaluated in deterministic sequential order after wg.Wait().
+type clusterEnvPrefetch struct {
+	ns              string
+	nsErr           error
+	addons          k8s.AddonRawProbe
+	priorityClasses []string
+	priorityErr     error
+	lq              localQueuePrefetch
+}
+
+// kueueResourceMatchResult holds the raw result of a Kueue resource list query before
+// sequential logging and error formatting.
+type kueueResourceMatchResult struct {
+	matched   bool
+	notFound  bool
+	forbidden bool
+	err       error
+}
+
 // clusterState holds GKE cluster metadata loaded by Initialize for the active cluster.
 type clusterState struct {
 	clusterName       string
@@ -100,6 +140,7 @@ type clusterState struct {
 	clusterDesc       gkeCluster
 	napEnabled        bool
 	napLimits         map[string]int64
+	preProbed         preProbedContext
 }
 
 // clusterAPICaches holds cluster- and context-scoped API discovery and read caches reset when

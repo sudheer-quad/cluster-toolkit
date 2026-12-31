@@ -41,6 +41,10 @@ const (
 )
 
 func (g *GKEOrchestrator) configureClusterEnvironment(job *orchestrator.JobDefinition) error {
+	return g.configureClusterEnvironmentWithPrefetch(job, localQueuePrefetch{})
+}
+
+func (g *GKEOrchestrator) configureClusterEnvironmentWithPrefetch(job *orchestrator.JobDefinition, pref localQueuePrefetch) error {
 	ns, err := g.client.CurrentNamespace(job.ClusterName, job.ClusterLocation, job.ProjectID)
 	if err != nil {
 		return err
@@ -51,7 +55,7 @@ func (g *GKEOrchestrator) configureClusterEnvironment(job *orchestrator.JobDefin
 	}
 
 	explicitQueue := job.KueueQueueName != ""
-	localQueue, discovered, err := g.client.ResolveKueueQueue(job.KueueQueueName, ns)
+	localQueue, discovered, err := g.resolveKueueQueueWithPrefetch(job.KueueQueueName, ns, pref)
 	if err != nil {
 		if job.DryRunManifest == "" || explicitQueue {
 			return err
@@ -64,7 +68,14 @@ func (g *GKEOrchestrator) configureClusterEnvironment(job *orchestrator.JobDefin
 	if job.DryRunManifest != "" {
 		return nil
 	}
-	return g.ensureLocalQueueExists(localQueue, ns, discovered, explicitQueue)
+	return g.ensureLocalQueueExistsWithPrefetch(localQueue, ns, discovered, explicitQueue, pref)
+}
+
+func (g *GKEOrchestrator) resolveKueueQueueWithPrefetch(requestedQueue, ns string, pref localQueuePrefetch) (string, bool, error) {
+	if requestedQueue == "" && pref.checked && !pref.explicit {
+		return g.client.ResolveKueueQueueFromList(pref.queues, pref.err, ns)
+	}
+	return g.client.ResolveKueueQueue(requestedQueue, ns)
 }
 
 func (g *GKEOrchestrator) formatAvailableLocalQueues(ns string) string {
@@ -107,11 +118,15 @@ func (g *GKEOrchestrator) ensureLocalQueueNonInteractive(localQueue, ns string, 
 
 // ensureLocalQueueExists verifies that the specified LocalQueue exists in the namespace, prompting to create it if missing.
 func (g *GKEOrchestrator) ensureLocalQueueExists(localQueue, ns string, discovered, explicitQueue bool) error {
+	return g.ensureLocalQueueExistsWithPrefetch(localQueue, ns, discovered, explicitQueue, localQueuePrefetch{})
+}
+
+func (g *GKEOrchestrator) ensureLocalQueueExistsWithPrefetch(localQueue, ns string, discovered, explicitQueue bool, pref localQueuePrefetch) error {
 	if discovered {
 		return nil
 	}
 	if explicitQueue {
-		exists, err := g.client.CheckLocalQueueExists(localQueue, ns)
+		exists, err := g.checkExplicitLocalQueueExists(localQueue, ns, pref)
 		if err != nil {
 			return fmt.Errorf("failed to check if LocalQueue exists: %w", err)
 		}
@@ -131,6 +146,13 @@ func (g *GKEOrchestrator) ensureLocalQueueExists(localQueue, ns string, discover
 		return fmt.Errorf("LocalQueue '%s' does not exist in namespace '%s' and user declined to create default queues.%s Please create one manually or specify an existing queue using --queue flag", localQueue, ns, availableStr)
 	}
 	return g.createDefaultQueues(localQueue, ns)
+}
+
+func (g *GKEOrchestrator) checkExplicitLocalQueueExists(localQueue, ns string, pref localQueuePrefetch) (bool, error) {
+	if pref.checked && pref.explicit && pref.name == localQueue {
+		return pref.exists, pref.err
+	}
+	return g.client.CheckLocalQueueExists(localQueue, ns)
 }
 
 // createDefaultQueues creates a LocalQueue in the target namespace and, if absent, a corresponding ClusterQueue (DefaultClusterQueue) and ResourceFlavors.

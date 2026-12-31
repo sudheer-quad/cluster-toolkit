@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,60 @@ func TestClient_SetContext_ProbedClientPreservation(t *testing.T) {
 	c.SetContext("")
 	if c.KubeContext != "" || c.probedContext != "" {
 		t.Errorf("SetContext(\"\") = (ctx=%q, probed=%q), want both empty", c.KubeContext, c.probedContext)
+	}
+}
+
+func TestClient_ClearContextPreservingProbe(t *testing.T) {
+	t.Parallel()
+	c := newTestClient(seedContextCaches)
+	hc := &http.Client{}
+	c.probedHTTPClient = hc
+
+	c.ClearContextPreservingProbe("ctx-a")
+	if c.KubeContext != "" || c.probedContext != "ctx-a" || c.probedHTTPClient != hc {
+		t.Errorf("ClearContextPreservingProbe(match) = (ctx=%q, probed=%q, hcMatch=%v)", c.KubeContext, c.probedContext, c.probedHTTPClient == hc)
+	}
+	assertNonProbeCachesCleared(t, c)
+
+	c.ClearContextPreservingProbe("ctx-b")
+	if c.probedContext != "" || c.probedHTTPClient != nil {
+		t.Errorf("ClearContextPreservingProbe(mismatch) must clear probedClientCache")
+	}
+}
+
+func TestClient_ClearContextPreservingProbe_ReusesHTTPTransport(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := k8stest.NewCountingVersionAndListServer(t, &hits)
+	cfg := clientcmdapi.NewConfig()
+	cfg.Clusters["ctx-a"] = &clientcmdapi.Cluster{Server: srv.URL}
+	cfg.Contexts["ctx-a"] = &clientcmdapi.Context{Cluster: "ctx-a", Namespace: "ml"}
+
+	c := newTestClient(func(o *Client) {
+		o.KubeconfigLoader = k8stest.StaticLoader(cfg)
+	})
+	if outcome, detail := c.ProbeContext("ctx-a"); outcome != ProbeOK {
+		t.Fatalf("ProbeContext() = (%v, %q), want ProbeOK", outcome, detail)
+	}
+	probedHC := c.probedHTTPClient
+	if probedHC == nil {
+		t.Fatal("expected ProbeContext to cache probedHTTPClient")
+	}
+
+	c.ClearContextPreservingProbe("ctx-a")
+	c.SetContext("ctx-a")
+	if c.probedHTTPClient != probedHC {
+		t.Fatalf("expected warmed probedHTTPClient preserved through ClearContextPreservingProbe + SetContext")
+	}
+	kc, err := c.RequireKubeClient()
+	if err != nil {
+		t.Fatalf("RequireKubeClient() err = %v", err)
+	}
+	if _, err := kc.ListJobSets("ml", ""); err != nil {
+		t.Fatalf("ListJobSets() err = %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Errorf("server hits = %d, want 2 (1 /version probe + 1 ListJobSets reusing transport)", hits.Load())
 	}
 }
 

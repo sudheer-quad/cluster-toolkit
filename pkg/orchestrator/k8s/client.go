@@ -54,14 +54,22 @@ func NewClient(contextResolver ContextResolver) *Client {
 // A freshly probed HTTP client for ctxName is preserved so callers can probe before pinning without
 // rebuilding the transport.
 func (c *Client) SetContext(ctxName string) {
-	if ctxName == "" || c.probedContext != ctxName {
-		c.ClearProbedClient()
-	}
+	c.resetContextForTarget(ctxName, ctxName)
+}
+
+func (c *Client) resetContextCachesOnly() {
 	c.resetStorageCaches()
 	c.resetAPICaches()
 	c.Addons = AddonPlan{}
+}
+
+func (c *Client) resetContextForTarget(keepProbedContext, newContext string) {
+	if keepProbedContext == "" || c.probedContext != keepProbedContext {
+		c.ClearProbedClient()
+	}
+	c.resetContextCachesOnly()
 	c.clearManagedDynamicClient()
-	c.KubeContext = ctxName
+	c.KubeContext = newContext
 }
 
 // resetAPICaches clears cluster-scoped API discovery and read caches without disturbing submission-wide
@@ -77,9 +85,14 @@ func (c *Client) resetAPICaches() {
 // ResetContextCaches clears all cluster-scoped caches whenever kubectl switches contexts.
 func (c *Client) ResetContextCaches() {
 	c.ClearProbedClient()
-	c.resetStorageCaches()
-	c.resetAPICaches()
-	c.Addons = AddonPlan{}
+	c.resetContextCachesOnly()
+}
+
+// ClearContextPreservingProbe clears KubeContext, managed dynamic client state, and context caches,
+// preserving any pre-probed HTTP client matching keepProbedContext so a validated context reuse
+// keeps the warmed transport and exec-plugin token cache.
+func (c *Client) ClearContextPreservingProbe(keepProbedContext string) {
+	c.resetContextForTarget(keepProbedContext, "")
 }
 
 // ResetSubmissionState clears the per-submission state so a reused client starts every submission

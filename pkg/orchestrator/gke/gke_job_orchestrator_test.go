@@ -3714,3 +3714,33 @@ func TestApplyManifest_NamespacePolicyPreflightCPUAndDryRun(t *testing.T) {
 		}
 	})
 }
+
+func TestInitializeJobSubmission_ReusesPrefetchedLocalQueue(t *testing.T) {
+	kc := testHealthyAddonsKubeClient("default")
+	kc.ListCounts = map[string]int{}
+	kc.GetCounts = map[string]int{}
+	kc.Objects["localqueues"] = []unstructured.Unstructured{
+		{Object: map[string]any{
+			"metadata": map[string]any{"name": "default", "namespace": "default"},
+			"spec":     map[string]any{"clusterQueue": "default"},
+		}},
+	}
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.clusterDesc = testClusterDesc(true, true)
+	orc.client.Namespace = "default"
+	orc.client.KubeClient = kc
+	orc.client.KubeconfigLoader = k8stest.StaticLoader(k8stest.KubeconfigWith("https://"+testDNSHost, nil, gkeExec(), k8stest.TestContext))
+
+	job := &orchestrator.JobDefinition{
+		WorkloadName:    "test-job",
+		ClusterName:     testCluster,
+		ClusterLocation: testLocation,
+		ProjectID:       testProject,
+	}
+	if err := orc.initializeJobSubmission(job); err != nil {
+		t.Fatalf("initializeJobSubmission() err = %v", err)
+	}
+	if job.KueueQueueName != "default" || kc.ListCounts["localqueues"] != 1 || kc.GetCounts["namespaces"] != 1 {
+		t.Errorf("queue=%q lqLists=%d nsGets=%d, want default, 1, 1", job.KueueQueueName, kc.ListCounts["localqueues"], kc.GetCounts["namespaces"])
+	}
+}

@@ -433,16 +433,20 @@ func evaluateExistingContext(cfg *clientcmdapi.Config, clusterName, location, pr
 		check.reason = reason
 		return check
 	}
-	// Namespace is a targeting concern (ValidateTargetNamespaceExists reports a bad one) and kubectl
-	// does not enforce DNS-1123 on it, so keep it out of the reuse decision.
-	usable, ctxCopy := *cfg, *kubeCtx
-	ctxCopy.Namespace = ""
-	usable.Contexts = map[string]*clientcmdapi.Context{name: &ctxCopy}
-	if err := clientcmd.ConfirmUsable(usable, name); err != nil {
+	if err := confirmKubeContextUsable(cfg, name, kubeCtx); err != nil {
 		check.reason = fmt.Sprintf("invalid kubeconfig context: %v", err)
 		return check
 	}
 	return check
+}
+
+// confirmKubeContextUsable validates kubeconfig structure ignoring Namespace (a targeting concern
+// validated separately by ValidateTargetNamespaceExists, not enforced as DNS-1123 by kubectl).
+func confirmKubeContextUsable(cfg *clientcmdapi.Config, name string, kubeCtx *clientcmdapi.Context) error {
+	usable, ctxCopy := *cfg, *kubeCtx
+	ctxCopy.Namespace = ""
+	usable.Contexts = map[string]*clientcmdapi.Context{name: &ctxCopy}
+	return clientcmd.ConfirmUsable(usable, name)
 }
 
 func validateClusterTLS(cluster *clientcmdapi.Cluster, mode endpointMode, desc gkeCluster) string {
@@ -515,6 +519,60 @@ func forceCredentialRefreshEnv(getenv func(string) string) bool {
 		getenv = os.Getenv
 	}
 	return isTruthySetting(getenv(refreshCredentialsEnv))
+}
+
+// speculativeProbeContextName returns the canonical gke_<project>_<location>_<cluster> context
+// name when location is non-empty, GCLUSTER_REFRESH_CREDENTIALS is unset, and kubeconfig already
+// has a structurally valid GKE exec-auth entry for that context. Initialize uses this to overlap
+// ProbeContext with clusters.get; configureKubectl still runs full endpoint and CA validation
+// against clusterDesc before reusing the result.
+func (g *GKEOrchestrator) speculativeProbeContextName(clusterName, location, projectID string) string {
+	clusterName = strings.TrimSpace(clusterName)
+	location = strings.TrimSpace(location)
+	projectID = strings.TrimSpace(projectID)
+	if clusterName == "" || location == "" || projectID == "" || forceCredentialRefreshEnv(g.client.Getenv()) {
+		return ""
+	}
+	cfg, err := g.client.LoadKubeconfig()
+	if err != nil || cfg == nil {
+		return ""
+	}
+	name, kubeCtx, ok := gkeNamedContext(cfg, clusterName, location, projectID)
+	if !ok || kubeCtx == nil {
+		return ""
+	}
+	if !isSpeculativeGKEContextUsable(cfg, name, kubeCtx) {
+		return ""
+	}
+	return name
+}
+
+func isSpeculativeGKEContextUsable(cfg *clientcmdapi.Config, name string, kubeCtx *clientcmdapi.Context) bool {
+	cluster := cfg.Clusters[kubeCtx.Cluster]
+	if cluster == nil || cluster.InsecureSkipTLSVerify || cluster.CertificateAuthority != "" {
+		return false
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(cluster.Server)), "https://") {
+		return false
+	}
+	if validateGKEExecAuth(cfg.AuthInfos[kubeCtx.AuthInfo], kubeCtx.AuthInfo) != "" {
+		return false
+	}
+	return confirmKubeContextUsable(cfg, name, kubeCtx) == nil
+}
+
+func (g *GKEOrchestrator) takePreProbedContext() preProbedContext {
+	p := g.clusterState.preProbed
+	g.clusterState.preProbed = preProbedContext{}
+	return p
+}
+
+func (g *GKEOrchestrator) resolveContextProbe(contextName string, preProbed preProbedContext) (k8s.ProbeOutcome, string) {
+	if preProbed.valid && preProbed.contextName == contextName {
+		return preProbed.outcome, preProbed.stderr
+	}
+	g.client.ClearProbedClient()
+	return g.client.ProbeContext(contextName)
 }
 
 // inspectExistingContext loads the kubeconfig and statically validates the cluster's entry.
@@ -692,10 +750,11 @@ func (g *GKEOrchestrator) endpointConnectivityError(clusterName string, attempts
 // GCLUSTER_REFRESH_CREDENTIALS=1 skips reuse.
 func (g *GKEOrchestrator) configureKubectl(clusterName, clusterLocation, projectID string) error {
 	g.clearClusterStateIfMismatched(clusterName, clusterLocation, projectID)
-	g.resetClusterContextCaches()
-	g.client.SetContext("")
+	preProbed := g.takePreProbedContext()
+	g.resetClusterContextCachesPreservingProbe(preProbed.contextName)
 	defer func() {
 		if g.client.KubeContext == "" {
+			g.client.ClearProbedClient()
 			g.client.ResetManagedDynamicClient()
 		}
 	}()
@@ -705,17 +764,19 @@ func (g *GKEOrchestrator) configureKubectl(clusterName, clusterLocation, project
 	projectID = strings.TrimSpace(projectID)
 
 	if forceCredentialRefreshEnv(g.client.Getenv()) {
+		g.client.ClearProbedClient()
 		logging.Info("%s is set; refreshing GKE credentials for cluster '%s'...", refreshCredentialsEnv, clusterName)
 		return g.regenerateKubeContext(clusterName, clusterLocation, projectID, avoid)
 	}
 
 	check := g.inspectExistingContext(clusterName, clusterLocation, projectID)
 	if !check.reusable() {
+		g.client.ClearProbedClient()
 		logging.Info("No reusable kubeconfig context for cluster '%s' (%s). Fetching credentials...", clusterName, check.reason)
 		return g.regenerateKubeContext(clusterName, clusterLocation, projectID, avoid)
 	}
 
-	outcome, stderr := g.client.ProbeContext(check.contextName)
+	outcome, stderr := g.resolveContextProbe(check.contextName, preProbed)
 	switch outcome {
 	case k8s.ProbeOK, k8s.ProbeForbidden:
 		g.client.SetContext(check.contextName)

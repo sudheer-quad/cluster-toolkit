@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hpc-toolkit/pkg/logging"
 	"hpc-toolkit/pkg/orchestrator"
@@ -30,6 +31,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func testAdmissionCheckWithActive(name, controllerName, activeStatus string) unstructured.Unstructured {
@@ -552,4 +554,108 @@ func TestVerifyStaticSlicingActive_NormalizedCacheAndErrors(t *testing.T) {
 			t.Fatalf("verifyStaticSlicingActive(503) err = %v, want ServiceUnavailable", err)
 		}
 	})
+}
+
+func TestCheckDynamicSlicingPreconditions_ConcurrentReads(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	go func() {
+		<-arrived
+		<-arrived
+		close(release)
+	}()
+
+	kc := &k8stest.MockKubeClient{
+		Namespace:  "default",
+		ListCounts: map[string]int{},
+		ListFunc: func(gvr schema.GroupVersionResource, _, _, _ string) ([]unstructured.Unstructured, error) {
+			arrived <- struct{}{}
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+				t.Errorf("checkDynamicSlicingPreconditions(%s) did not run concurrently", gvr.Resource)
+			}
+			if gvr.Resource == "topologies" {
+				return []unstructured.Unstructured{testTopologyObject("tpu-topo", "cloud.google.com/gke-tpu-slice-2x2x1-id")}, nil
+			}
+			return []unstructured.Unstructured{testAdmissionCheckWithActive("ds-ac", sliceAdmissionCheckController, "True")}, nil
+		},
+	}
+	orc := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orc.client.KubeClient = kc
+
+	ok, err := orc.checkDynamicSlicingPreconditions("tpu7x-standard-4t")
+	if err != nil || !ok || kc.ListCounts["topologies"] != 1 || kc.ListCounts["admissionchecks"] != 1 || !orc.sliceAdmissionChecks["ds-ac"] {
+		t.Fatalf("checkDynamicSlicingPreconditions() = (%v, %v) counts=%v checks=%v", ok, err, kc.ListCounts, orc.sliceAdmissionChecks)
+	}
+	// Second call hits cache with zero extra K8s reads.
+	ok2, err2 := orc.checkDynamicSlicingPreconditions("tpu7x-standard-4t")
+	if err2 != nil || !ok2 || kc.ListCounts["topologies"] != 1 || kc.ListCounts["admissionchecks"] != 1 {
+		t.Errorf("cached checkDynamicSlicingPreconditions() = (%v, %v) counts=%v", ok2, err2, kc.ListCounts)
+	}
+}
+
+func TestCheckDynamicSlicingPreconditions_SequentialErrorPrecedence(t *testing.T) {
+	topoErr := errors.New("topologies boom")
+	acErr := errors.New("admissionchecks boom")
+
+	orcBoth := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcBoth.client.KubeClient = &k8stest.MockKubeClient{
+		ListErrs: map[string]error{"topologies": topoErr, "admissionchecks": acErr},
+	}
+	if _, err := orcBoth.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); !errors.Is(err, topoErr) {
+		t.Fatalf("both fail err = %v, want wrapped %v", err, topoErr)
+	}
+
+	orcNoTopo := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcNoTopo.client.KubeClient = &k8stest.MockKubeClient{
+		ListErrs: map[string]error{"admissionchecks": acErr},
+	}
+	snap, restore := logging.CaptureForTesting(t)
+	ok, err := orcNoTopo.checkDynamicSlicingPreconditions("tpu7x-standard-4t")
+	infoOut, _ := snap()
+	restore()
+	if err != nil || ok || strings.Contains(infoOut, "AdmissionCheck") || orcNoTopo.sliceAdmissionCheckChecked {
+		t.Fatalf("absent topologies = (%v, %v) logs=%q checked=%v", ok, err, infoOut, orcNoTopo.sliceAdmissionCheckChecked)
+	}
+
+	orcACOnly := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcACOnly.client.KubeClient = &k8stest.MockKubeClient{
+		Objects:  map[string][]unstructured.Unstructured{"topologies": {testTopologyObject("tpu-topo", "cloud.google.com/gke-tpu-slice-2x2x1-id")}},
+		ListErrs: map[string]error{"admissionchecks": acErr},
+	}
+	if _, err := orcACOnly.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); !errors.Is(err, acErr) {
+		t.Fatalf("acErr only = %v, want wrapped %v", err, acErr)
+	}
+	if !orcACOnly.slicingTopologiesChecked || !orcACOnly.slicingTopologiesDetected {
+		t.Errorf("topologies result should remain cached when only admissionchecks failed")
+	}
+}
+
+func TestCheckDynamicSlicingPreconditions_DisabledCachedFalseAndClientError(t *testing.T) {
+	orcDisabled := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcDisabled.client.Addons = k8s.AddonPlan{Resolved: true, KueueEnabled: false}
+	if ok, err := orcDisabled.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); err != nil || ok {
+		t.Fatalf("Kueue disabled = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	orcCachedFalse := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcCachedFalse.slicingTopologiesChecked = true
+	orcCachedFalse.slicingTopologiesDetected = false
+	orcCachedFalse.client.KubeClient = &k8stest.MockKubeClient{ListErrs: map[string]error{"topologies": errors.New("must not query")}}
+	if ok, err := orcCachedFalse.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); err != nil || ok {
+		t.Fatalf("cached false = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	orcErr := newTestGKEOrchestrator(k8stest.NewMockExecutor(nil))
+	orcErr.client.KubeClient = nil
+	orcErr.client.KubeContext = ""
+	if _, err := orcErr.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); err == nil || !strings.Contains(err.Error(), "failed to query Kueue topologies") {
+		t.Fatalf("RequireKubeClient error (topologies) = %v", err)
+	}
+	orcErr.slicingTopologiesChecked = true
+	orcErr.slicingTopologiesDetected = true
+	if _, err := orcErr.checkDynamicSlicingPreconditions("tpu7x-standard-4t"); err == nil || !strings.Contains(err.Error(), "failed to query Kueue AdmissionChecks") {
+		t.Fatalf("RequireKubeClient error (AdmissionChecks) = %v", err)
+	}
 }

@@ -54,10 +54,19 @@ func (g *GKEOrchestrator) SetKubeClient(c k8s.KubeClient) {
 	g.clusterAPICaches = newClusterAPICaches()
 }
 
-func (g *GKEOrchestrator) resetClusterContextCaches() {
-	g.client.ResetContextCaches()
+func (g *GKEOrchestrator) resetGKEClusterCaches() {
 	g.clusterAPICaches = newClusterAPICaches()
 	g.resourcePolicyCache = make(map[string]resourcePolicyCacheEntry)
+}
+
+func (g *GKEOrchestrator) resetClusterContextCaches() {
+	g.client.ResetContextCaches()
+	g.resetGKEClusterCaches()
+}
+
+func (g *GKEOrchestrator) resetClusterContextCachesPreservingProbe(keepProbedContext string) {
+	g.client.ClearContextPreservingProbe(keepProbedContext)
+	g.resetGKEClusterCaches()
 }
 
 func (g *GKEOrchestrator) newStorageManager() *k8s.StorageManager {
@@ -93,6 +102,7 @@ func (cs clusterState) matchesClusterTarget(clusterName, location, projectID str
 func (g *GKEOrchestrator) clearClusterStateIfMismatched(clusterName, location, projectID string) {
 	if !g.matchesClusterTarget(clusterName, location, projectID) {
 		g.clusterState = clusterState{}
+		g.client.ClearProbedClient()
 	}
 }
 
@@ -381,8 +391,11 @@ func (g *GKEOrchestrator) initializeJobSubmission(job *orchestrator.JobDefinitio
 		return err
 	}
 
+	var lqPref localQueuePrefetch
 	if job.DryRunManifest == "" {
-		if err := g.validateClusterState(job); err != nil {
+		var err error
+		lqPref, err = g.validateClusterStateWithPrefetch(job, true)
+		if err != nil {
 			return err
 		}
 	} else if g.client.IsEnvTruthy(k8s.DisableJobSetEnvVar) || g.client.IsEnvTruthy(k8s.DisableKueueEnvVar) || g.client.IsAirGapped() {
@@ -397,7 +410,7 @@ func (g *GKEOrchestrator) initializeJobSubmission(job *orchestrator.JobDefinitio
 		return err
 	}
 
-	return g.configureClusterEnvironment(job)
+	return g.configureClusterEnvironmentWithPrefetch(job, lqPref)
 }
 
 func (g *GKEOrchestrator) buildContainerImage(job orchestrator.JobDefinition) (string, error) {

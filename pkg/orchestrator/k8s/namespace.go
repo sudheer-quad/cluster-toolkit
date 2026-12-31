@@ -69,15 +69,40 @@ func (c *Client) pinnedContextNamespace() (string, bool) {
 	return orchestrator.ContextNamespace(kubeCtx), true
 }
 
+// ProbeNamespaceExists fetches ns via kc without logging so callers can overlap it with other reads.
+func ProbeNamespaceExists(kc KubeClient, ns string) error {
+	_, err := kc.GetResource(NamespaceGVR, "", ns)
+	return err
+}
+
+// EmptyTargetNamespaceError formats the user-facing error when no target namespace can be resolved.
+func (c *Client) EmptyTargetNamespaceError(clusterName string) error {
+	return fmt.Errorf("target namespace cannot be empty for %s %q. Please pass --gke-namespace, or set a default namespace in your kubeconfig context (e.g., 'kubectl config set-context --current --namespace=<namespace>')", c.clusterKind(), clusterName)
+}
+
+// FinalizeTargetNamespaceCheck interprets a ProbeNamespaceExists result sequentially, logging on 403.
+func (c *Client) FinalizeTargetNamespaceCheck(clusterName, ns string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case apierrors.IsNotFound(err):
+		return fmt.Errorf("target namespace %q does not exist on %s %q. Please create the namespace first (e.g., '%s')", ns, c.clusterKind(), clusterName, KubectlCommandLine(c.KubeContext, "create", "namespace", ns))
+	case IsForbiddenError(err):
+		logging.Warn("Insufficient RBAC permissions to verify existence of namespace %q on cluster %q (403 Forbidden). Proceeding with job submission...", ns, clusterName)
+		return nil
+	default:
+		return fmt.Errorf("failed to verify existence of namespace %q on cluster %q: %w", ns, clusterName, err)
+	}
+}
+
 func (c *Client) ValidateTargetNamespaceExists(clusterName, location, projectID string) error {
-	clusterKind := c.clusterKind()
 	ns, err := c.CurrentNamespace(clusterName, location, projectID)
 	if err != nil {
 		return err
 	}
 
 	if ns == "" {
-		return fmt.Errorf("target namespace cannot be empty for %s %q. Please pass --gke-namespace, or set a default namespace in your kubeconfig context (e.g., 'kubectl config set-context --current --namespace=<namespace>')", clusterKind, clusterName)
+		return c.EmptyTargetNamespaceError(clusterName)
 	}
 
 	kc, err := c.RequireKubeClient()
@@ -85,18 +110,7 @@ func (c *Client) ValidateTargetNamespaceExists(clusterName, location, projectID 
 		return fmt.Errorf("failed to initialize Kubernetes client for namespace validation: %w", err)
 	}
 
-	_, err = kc.GetResource(NamespaceGVR, "", ns)
-	switch {
-	case err == nil:
-		return nil
-	case apierrors.IsNotFound(err):
-		return fmt.Errorf("target namespace %q does not exist on %s %q. Please create the namespace first (e.g., '%s')", ns, clusterKind, clusterName, KubectlCommandLine(c.KubeContext, "create", "namespace", ns))
-	case IsForbiddenError(err):
-		logging.Warn("Insufficient RBAC permissions to verify existence of namespace %q on cluster %q (403 Forbidden). Proceeding with job submission...", ns, clusterName)
-		return nil
-	default:
-		return fmt.Errorf("failed to verify existence of namespace %q on cluster %q: %w", ns, clusterName, err)
-	}
+	return c.FinalizeTargetNamespaceCheck(clusterName, ns, ProbeNamespaceExists(kc, ns))
 }
 
 var (

@@ -1057,11 +1057,12 @@ const (
 )
 
 type jobSetAddonProbe struct {
-	state     addonState
-	crdExists bool
-	epReady   bool
-	epErr     error
-	checkedEP bool
+	state       addonState
+	crdExists   bool
+	epReady     bool
+	epForbidden bool
+	epErr       error
+	checkedEP   bool
 }
 
 type kueueAddonProbe struct {
@@ -1070,6 +1071,10 @@ type kueueAddonProbe struct {
 	dep            *appsv1.Deployment
 	depForbidden   bool
 	currentVersion string
+	epReady        bool
+	epForbidden    bool
+	epErr          error
+	checkedEP      bool
 }
 
 type jobSetRawProbe struct {
@@ -1079,7 +1084,10 @@ type jobSetRawProbe struct {
 	crdForbidden bool
 	svcExists    bool
 	svcForbidden bool
+	epReady      bool
 	epForbidden  bool
+	epErr        error
+	checkedEP    bool
 }
 
 type kueueRawProbe struct {
@@ -1088,6 +1096,21 @@ type kueueRawProbe struct {
 	dep          *appsv1.Deployment
 	depInstalled bool
 	depForbidden bool
+	epReady      bool
+	epForbidden  bool
+	epErr        error
+	checkedEP    bool
+}
+
+// AddonRawProbe holds the read-only raw probe results for JobSet and Kueue fetched concurrently
+// before sequential logging, partial-install checks, webhook verification, and action decisions.
+type AddonRawProbe struct {
+	probed        bool
+	jsDisabled    bool
+	kueueDisabled bool
+	jsRaw         jobSetRawProbe
+	kueueRaw      kueueRawProbe
+	err           error
 }
 
 type addonActions struct {
